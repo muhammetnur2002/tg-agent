@@ -1,0 +1,230 @@
+# Источники новостей.
+#
+# Все фиды ниже проверены 06.09.2026 и отдавали свежие записи
+# (кроме помеченных "не проверен" — прогони `python check_feeds.py` у себя).
+#
+# Поля:
+#   name    — как источник называется в логах и в подписи поста
+#   url     — ссылка на RSS/Atom
+#   lang    — язык оригинала (агент всё равно пишет пост на языке из настроек)
+#   weight  — приоритет при отборе: 1.0 обычный, выше — доверяем больше
+#   topics  — подсказка, к каким рубрикам обычно относится источник.
+#             Если список общий (vc.ru, Хабр) — ставим несколько,
+#             финальную рубрику определяет классификатор в fetcher.py
+#
+# Как добавить источник: найди на сайте ссылку /rss, /feed или /rss.xml,
+# добавь блок сюда, запусти `python check_feeds.py`.
+
+feeds:
+  # ── IT и разработка ─────────────────────────────────────────
+  - name: "Хабр — лучшее за день"
+    url: "https://habr.com/ru/rss/articles/top/daily/?fl=ru"
+    lang: ru
+    weight: 1.3
+    topics: [it, hr]
+
+  - name: "Хабр — новости"
+    url: "https://habr.com/ru/rss/news/?fl=ru"
+    lang: ru
+    weight: 1.1
+    topics: [it]
+
+  - name: "Tproger"
+    url: "https://tproger.ru/feed/"
+    lang: ru
+    weight: 1.0
+    topics: [it]
+
+  - name: "CNews"
+    url: "https://www.cnews.ru/inc/rss/news.xml"
+    lang: ru
+    weight: 0.9
+    topics: [it]
+
+  - name: "TechCrunch"
+    url: "https://techcrunch.com/feed/"
+    lang: en
+    weight: 1.2
+    topics: [it, marketing]
+
+  - name: "Hacker News (150+ баллов)"
+    url: "https://hnrss.org/frontpage?points=150"
+    lang: en
+    weight: 1.2
+    topics: [it]
+
+  - name: "The Verge"          # не проверен — сайт закрыт от моего прокси
+    url: "https://www.theverge.com/rss/index.xml"
+    lang: en
+    weight: 1.0
+    topics: [it]
+
+  - name: "Ars Technica"       # не проверен — сайт закрыт от моего прокси
+    url: "https://feeds.arstechnica.com/arstechnica/index"
+    lang: en
+    weight: 1.0
+    topics: [it]
+
+  # ── Маркетинг, PR, реклама ──────────────────────────────────
+  - name: "Sostav"
+    url: "https://www.sostav.ru/rss/"
+    lang: ru
+    weight: 1.3
+    topics: [marketing]
+
+  - name: "Cossa"
+    url: "https://www.cossa.ru/rss/"
+    lang: ru
+    weight: 1.2
+    topics: [marketing]
+
+  - name: "Marketing Dive"
+    url: "https://www.marketingdive.com/feeds/news/"
+    lang: en
+    weight: 1.1
+    topics: [marketing]
+
+  - name: "Search Engine Land"
+    url: "https://searchengineland.com/feed"
+    lang: en
+    weight: 1.0
+    topics: [marketing]
+
+  # ── HR и рынок труда ────────────────────────────────────────
+  - name: "HR Dive"
+    url: "https://www.hrdive.com/feeds/news/"
+    lang: en
+    weight: 1.3
+    topics: [hr]
+
+  - name: "Josh Bersin"
+    url: "https://joshbersin.com/feed/"
+    lang: en
+    weight: 1.2
+    topics: [hr]
+
+  # ── Общие деловые ленты (рубрика определяется по тексту) ────
+  - name: "VC.ru"
+    url: "https://vc.ru/rss/all"
+    lang: ru
+    weight: 1.0
+    topics: [marketing, it, hr]
+
+  - name: "Rusbase"
+    url: "https://rb.ru/feeds/all/"
+    lang: ru
+    weight: 0.9
+    topics: [it, marketing, hr]
+
+  # ── Кофе и кофейни ──────────────────────────────────────────
+  - name: "Perfect Daily Grind"
+    url: "https://perfectdailygrind.com/feed/"
+    lang: en
+    weight: 1.3
+    topics: [coffee]
+
+  - name: "Sprudge"
+    url: "https://sprudge.com/feed"
+    lang: en
+    weight: 1.2
+    topics: [coffee]
+
+  - name: "Daily Coffee News"
+    url: "https://dailycoffeenews.com/feed/"
+    lang: en
+    weight: 1.1
+    topics: [coffee]
+
+  - name: "World Coffee Portal"
+    url: "https://www.worldcoffeeportal.com/rss/"
+    lang: en
+    weight: 1.0
+    topics: [coffee]
+
+# Ключевые слова для определения рубрики у общих лент (vc.ru, Хабр, Rusbase).
+# Работают как быстрый фильтр до обращения к LLM — экономят токены.
+topic_keywords:
+  it:
+    - разработ
+    - программист
+    - нейросет
+    - искусственный интеллект
+    - backend
+    - python
+    - опенсорс
+    - open source
+    - кибербез
+    - startup
+    - стартап
+    - developer
+    - framework
+    - database
+    - LLM
+  marketing:
+    - маркетинг
+    - реклам
+    - бренд
+    - PR
+    - пиар
+    - смм
+    - SMM
+    - контент-план
+    - таргет
+    - воронк
+    - позиционирован
+    - marketing
+    - advertising
+    - branding
+    - campaign
+  hr:
+    - HR
+    - найм
+    - рекрут
+    - собеседован
+    - резюме
+    - ваканси
+    - выгоран
+    - удалёнк
+    - удаленк
+    - onboarding
+    - онбординг
+    - текучк
+    - зарплат
+    - hiring
+    - recruiting
+    - workforce
+    - employee
+    - talent
+  coffee:
+    - кофе
+    - бариста
+    - эспрессо
+    - кофейн
+    - арабика
+    - робуста
+    - обжарк
+    - coffee
+    - barista
+    - espresso
+    - roaster
+    - latte
+    - brewing
+
+# Рубрики канала: название, эмодзи и целевая доля постов.
+topics_meta:
+  it:
+    title: "IT и разработка"
+    emoji: "💻"
+    share: 0.35
+  marketing:
+    title: "Маркетинг, PR и реклама"
+    emoji: "📣"
+    share: 0.35
+  hr:
+    title: "HR и рынок труда"
+    emoji: "🧑‍💼"
+    share: 0.20
+  coffee:
+    title: "Кофе"
+    emoji: "☕️"
+    share: 0.10

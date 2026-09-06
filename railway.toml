@@ -1,0 +1,8 @@
+[build]
+builder = "NIXPACKS"
+
+[deploy]
+startCommand = "python main.py"
+# агент должен подниматься сам после сбоя сети или перезапуска платформы
+restartPolicyType = "ALWAYS"
+restartPolicyMaxRetries = 10

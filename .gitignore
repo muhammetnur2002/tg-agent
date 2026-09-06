@@ -1,0 +1,23 @@
+# секреты — никогда не попадают в репозиторий
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+
+# данные и логи
+*.db
+*.db-journal
+*.log
+agent.log*
+
+# python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+
+# ос
+.DS_Store
+Thumbs.db
