@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from datetime import datetime, timedelta
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -26,6 +27,10 @@ from core.db import DB
 from core.generator import Generator
 from core.llm import build_llm
 from core.pipeline import Pipeline
+from homework.agent import HomeworkAgent
+from homework.nlp import HomeworkNLP
+from homework.store import HomeworkStore
+from homework.telegram import build_router as build_homework_router
 
 
 def setup_logging() -> None:
@@ -101,21 +106,43 @@ def build_schedule(scheduler: AsyncIOScheduler, pipeline: Pipeline) -> None:
     )
 
 
+def enabled(name: str, default: bool = False) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    value = value.strip().lower()
+    if value in {"1", "true", "yes"}:
+        return True
+    if value in {"", "0", "false", "no"}:
+        return False
+    raise ValueError(f"{name} должен быть true или false.")
+
+
 async def main() -> None:
     setup_logging()
-    cfg.validate()
+    homework_enabled = enabled("HOMEWORK_ENABLED")
+    editorial_enabled = enabled("EDITORIAL_ENABLED", default=not homework_enabled)
+    if not homework_enabled and not editorial_enabled:
+        raise ValueError("Включите HOMEWORK_ENABLED или EDITORIAL_ENABLED.")
+    if editorial_enabled:
+        cfg.validate()
+    else:
+        cfg.check_proxy()
 
-    db = DB(cfg.db_path)
-    llm = build_llm(cfg.llm_provider, cfg.llm_key, base_url=cfg.llm_base_url)
-    selector_llm = (
-        build_llm(cfg.selector_provider, cfg.key_for(cfg.selector_provider),
-                  base_url=cfg.llm_base_url)
-        if cfg.selector_provider else llm
-    )
-    log.info("Пишет: %s / %s | отбирает: %s / %s",
-             llm.name, cfg.model_writer, selector_llm.name, cfg.model_selector)
-    topics_meta = load_yaml("sources.yaml")["topics_meta"]
-    generator = Generator(llm, topics_meta, selector_llm)
+    owners: set[int] = set()
+    daily_limit = 0
+    if homework_enabled:
+        if not cfg.bot_token or not cfg.openrouter_key:
+            raise ValueError("Для учебного агента нужны BOT_TOKEN и OPENROUTER_API_KEY.")
+        owners = {int(user.strip()) for user in os.getenv("HOMEWORK_OWNER_IDS", "").split(",")
+                  if user.strip()}
+        if cfg.admin_id:
+            owners.add(cfg.admin_id)
+        if not owners or any(owner < 1 for owner in owners):
+            raise ValueError("Укажите положительные Telegram ID в ADMIN_ID или HOMEWORK_OWNER_IDS.")
+        daily_limit = int(os.getenv("HOMEWORK_DAILY_REQUEST_LIMIT", "45"))
+        if daily_limit < 1:
+            raise ValueError("HOMEWORK_DAILY_REQUEST_LIMIT должен быть положительным числом.")
 
     session = AiohttpSession(proxy=cfg.proxy_url) if cfg.proxy_url else None
     if session:
@@ -126,41 +153,74 @@ async def main() -> None:
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
     dp = Dispatcher(storage=MemoryStorage())
-    pipeline = Pipeline(bot, db, generator)
-
-    dp.include_router(router)
-
     scheduler = AsyncIOScheduler(timezone=cfg.tz)
-    build_schedule(scheduler, pipeline)
-    scheduler.start()
-
-    me = await bot.get_me()
-    log.info("Бот @%s запущен. Канал: %s", me.username, cfg.channel_id)
-    await notify(
-        bot,
-        f"🟢 Агент запущен.\nСлоты: {', '.join(cfg.slots)} ({cfg.timezone})\n"
-        f"Лимит: {cfg.max_posts_per_day} постов в день.\n"
-        f"Модель: {cfg.model_writer} ({llm.name})\n/help — что я умею.",
-    )
-
-    # первый обход источников — через минуту после старта, чтобы не тормозить запуск
-    scheduler.add_job(
-        pipeline.refresh,
-        "date",
-        run_date=datetime.now(cfg.tz) + timedelta(minutes=1),
-        id="initial_refresh",
-    )
-
+    homework_store = None
+    db = None
+    polling_data = {}
     try:
-        await dp.start_polling(bot, db=db, pipeline=pipeline)
+        if homework_enabled:
+            webhook = await bot.get_webhook_info()
+            if webhook.url:
+                raise RuntimeError(
+                    "Для этого токена установлен Telegram webhook. Остановите прежний "
+                    "Telegram Trigger или удалите webhook на стороне владельца перед включением polling."
+                )
+            homework_store = HomeworkStore(cfg.db_path)
+            free_llm = build_llm("openrouter", cfg.openrouter_key)
+            homework = HomeworkAgent(
+                bot, homework_store,
+                HomeworkNLP(free_llm, "openrouter/free", lambda: homework_store.reserve_model_request(daily_limit)),
+                owners, os.getenv("HOMEWORK_OCR_LANGUAGES", "rus+eng"),
+            )
+            dp.include_router(build_homework_router(homework, cfg.admin_id if editorial_enabled else 0))
+            scheduler.add_job(
+                homework.remind, IntervalTrigger(minutes=2), id="homework_remind",
+                coalesce=True, max_instances=1, next_run_time=datetime.now(cfg.tz),
+            )
+        if editorial_enabled:
+            db = DB(cfg.db_path)
+            llm = build_llm(cfg.llm_provider, cfg.llm_key, base_url=cfg.llm_base_url)
+            selector_llm = (
+                build_llm(cfg.selector_provider, cfg.key_for(cfg.selector_provider), base_url=cfg.llm_base_url)
+                if cfg.selector_provider else llm
+            )
+            log.info("Пишет: %s / %s | отбирает: %s / %s",
+                     llm.name, cfg.model_writer, selector_llm.name, cfg.model_selector)
+            generator = Generator(llm, load_yaml("sources.yaml")["topics_meta"], selector_llm)
+            pipeline = Pipeline(bot, db, generator)
+            dp.include_router(router)
+            build_schedule(scheduler, pipeline)
+            polling_data = {"db": db, "pipeline": pipeline}
+            scheduler.add_job(
+                pipeline.refresh, "date", run_date=datetime.now(cfg.tz) + timedelta(minutes=1),
+                id="initial_refresh",
+            )
+
+        me = await bot.get_me()
+        log.info("Бот @%s запущен. Учебный режим: %s, редакционный режим: %s.",
+                 me.username, homework_enabled, editorial_enabled)
+        if editorial_enabled:
+            await notify(
+                bot,
+                f"🟢 Агент запущен.\nСлоты: {', '.join(cfg.slots)} ({cfg.timezone})\n"
+                f"Лимит: {cfg.max_posts_per_day} постов в день.\n"
+                f"Модель: {cfg.model_writer} ({llm.name})\n/help — что я умею.",
+            )
+        scheduler.start()
+        await dp.start_polling(bot, close_bot_session=False, **polling_data)
     finally:
-        scheduler.shutdown(wait=False)
+        if scheduler.running:
+            scheduler.shutdown(wait=False)
+            await asyncio.sleep(0)
+        if homework_store is not None:
+            homework_store.close()
         await bot.session.close()
-        db.close()
+        if db is not None:
+            db.close()
 
 
 if __name__ == "__main__":
     try:
         asyncio.run(main())
-    except (KeyboardInterrupt, SystemExit):
+    except KeyboardInterrupt:
         pass

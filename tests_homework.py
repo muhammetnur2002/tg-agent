@@ -1,0 +1,274 @@
+"""Offline regression tests for Telegram routing, deadlines and personal progress."""
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import AsyncMock
+from zoneinfo import ZoneInfo
+
+from aiogram import Bot, Dispatcher
+from aiogram.client.session.base import BaseSession
+from aiogram.methods import AnswerCallbackQuery, GetChatMember, GetMe, SendMessage
+from aiogram.types import ChatMemberAdministrator, ChatMemberLeft, ChatMemberMember, Message, Update, User
+
+from homework.agent import HomeworkAgent, deadline_for, profile_from_text
+from homework.nlp import Assignment, Brief, HomeworkNLP, Lesson, LessonTurn, Part, StudySchedule, claim_number, next_lesson
+from homework.store import HomeworkStore
+from homework.telegram import build_router, tools_for
+
+BOT_ID = 99999
+OWNER = 200
+STUDENT = 201
+OTHER = 202
+OUTSIDER = 203
+GROUP = -10001
+
+
+def account(user):
+    return User(id=user, first_name=f"User{user}", is_bot=user == BOT_ID,
+                username="edu_test_bot" if user == BOT_ID else None)
+
+
+class TelegramSession(BaseSession):
+    def __init__(self):
+        super().__init__()
+        self.calls = []
+        self.allowed = {OWNER, STUDENT, OTHER, BOT_ID}
+
+    async def close(self):
+        pass
+
+    async def stream_content(self, url, **kwargs):
+        yield b""
+
+    async def make_request(self, bot, method, timeout=None):
+        self.calls.append(method)
+        if isinstance(method, SendMessage):
+            return Message(
+                message_id=1000 + len(self.calls), date=datetime.now(timezone.utc),
+                chat={"id": method.chat_id, "type": "supergroup" if method.chat_id == GROUP else "private",
+                      "title": "Marketing" if method.chat_id == GROUP else None},
+                text=method.text, from_user=account(BOT_ID),
+                reply_markup=method.reply_markup,
+            )
+        if isinstance(method, AnswerCallbackQuery):
+            return True
+        if isinstance(method, GetMe):
+            return account(BOT_ID)
+        if isinstance(method, GetChatMember):
+            if method.user_id in {OWNER, BOT_ID}:
+                flags = {key: False for key in ChatMemberAdministrator.model_fields if key.startswith("can_")}
+                return ChatMemberAdministrator(user=account(method.user_id), is_anonymous=False, **flags)
+            if method.user_id in self.allowed:
+                return ChatMemberMember(user=account(method.user_id))
+            return ChatMemberLeft(user=account(method.user_id))
+        raise AssertionError(type(method))
+
+    def messages(self, recipient):
+        return [call for call in self.calls if isinstance(call, SendMessage) and call.chat_id == recipient]
+
+
+class HomeworkFlow(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.path = Path(self.directory.name) / "test.db"
+        self.store = HomeworkStore(self.path)
+        self.addCleanup(self.store.close)
+        self.session = TelegramSession()
+        self.bot = Bot(f"{BOT_ID}:test-token", session=self.session)
+        self.nlp = AsyncMock(spec=HomeworkNLP)
+        self.nlp.schedule.return_value = StudySchedule(lessons=[
+            Lesson(subject="Маркетинг", weekday=4, at="10:00"),
+        ])
+        self.nlp.assignment.return_value = Assignment(
+            is_homework=True, subject="Маркетинг", title="Рынок",
+            due_type="explicit", due_at=datetime.now(timezone.utc) + timedelta(days=1),
+            parts=[Part(number=1, text="Сравнить цены"), Part(number=4, text="Анализ конкурентов")],
+        )
+        self.nlp.brief.return_value = Brief(
+            topic="Конкуренты", objective="Сравнить трёх конкурентов",
+            format="презентация", priority="Нужны проверяемые источники",
+        )
+        self.nlp.tutor.side_effect = [
+            LessonTurn(response="Пример: сравним признаки. Теперь попробуй сам."),
+            LessonTurn(response="Разобрали пункт полностью.", solved=True),
+        ]
+        self.agent = HomeworkAgent(self.bot, self.store, self.nlp, {OWNER}, "eng")
+        self.dispatcher = Dispatcher()
+        self.dispatcher.include_router(build_router(self.agent, OWNER))
+        self.index = 0
+
+    async def send(self, user, text, chat=None, reply=None, photo=False):
+        self.index += 1
+        data = {
+            "message_id": self.index, "from": account(user), "date": datetime.now(timezone.utc),
+            "chat": {"id": chat or user, "type": "supergroup" if chat else "private"},
+        }
+        if photo:
+            data.update(caption=text, photo=[{"file_id": "img", "file_unique_id": "u", "width": 640, "height": 480}])
+        else:
+            data["text"] = text
+        if reply:
+            data["reply_to_message"] = reply
+        await self.dispatcher.feed_update(self.bot, Update(update_id=self.index, message=Message.model_validate(data)))
+        return data
+
+    async def choose(self, user, data):
+        self.index += 1
+        update = Update.model_validate({
+            "update_id": self.index, "callback_query": {
+                "id": str(self.index), "from": account(user), "chat_instance": "fake", "data": data,
+                "message": {"message_id": self.index, "date": datetime.now(timezone.utc),
+                            "chat": {"id": user, "type": "private"}, "from": account(BOT_ID)},
+            },
+        })
+        await self.dispatcher.feed_update(self.bot, update)
+
+    async def configure(self):
+        today = datetime.now(timezone.utc).date()
+        await self.send(OWNER, "/edu_setup")
+        await self.send(OWNER, f"Вуз | Маркетинг | M-31 | 3 | 5 | {today-timedelta(days=1)} | "
+                              f"{today+timedelta(days=30)} | UTC | 00:00 | к паре")
+        await self.send(OWNER, "/edu_bind", GROUP)
+        self.assertEqual(self.store.groups(), [])
+        await self.send(OWNER, "Четверг 10:00 Маркетинг")
+        await self.send(OWNER, "/edu_confirm")
+        await self.send(OWNER, "/edu_bind", GROUP)
+        return self.store.groups()[0]["code"]
+
+    async def register(self, code, player):
+        await self.send(player, f"/start edu_{code}")
+        await self.send(player, f"Студент {player}")
+
+    async def test_group_onboarding_photo_claims_reminders_and_both_modes(self):
+        code = await self.configure()
+        self.assertIn(f"start=edu_{code}", self.session.messages(GROUP)[-1].text)
+        for user in (STUDENT, OTHER, OUTSIDER):
+            await self.register(code, user)
+        self.assertFalse(self.store.one("SELECT 1 FROM edu_students WHERE user=?", OUTSIDER))
+
+        self.agent.read_message = AsyncMock(return_value="/task Маркетинг. 1. Сравнить цены. 4. Анализ конкурентов.")
+        photo = await self.send(OWNER, "/task Маркетинг", GROUP, photo=True)
+        self.assertTrue(self.agent.read_message.await_args.args[0].photo)
+        await self.send(OWNER, "/task", GROUP, reply=photo)
+        self.assertEqual(self.nlp.assignment.await_count, 1)
+        await self.send(STUDENT, "Я четвёртый беру", GROUP, reply=photo)
+        student_delivery = self.session.messages(STUDENT)[-1]
+        self.assertIn("Анализ конкурентов", student_delivery.text)
+        await self.send(OTHER, "Я беру №4", GROUP, reply=photo)
+        self.assertIn("уже занят", self.session.messages(GROUP)[-1].text)
+        await self.send(OTHER, "Я первый беру", GROUP, reply=photo)
+        self.assertIn("Сравнить цены", self.session.messages(OTHER)[-1].text)
+
+        now = datetime.now(timezone.utc)
+        group = self.store.groups()[0]
+        self.session.calls.clear()
+        await self.agent.remind_group(group, now)
+        await self.agent.remind_group(group, now)
+        self.assertEqual(len(self.session.messages(GROUP)), 1)
+        self.assertEqual(len(self.session.messages(STUDENT)), 1)
+        self.assertNotIn("Сравнить цены", self.session.messages(STUDENT)[0].text)
+        self.assertNotIn("Анализ конкурентов", self.session.messages(OTHER)[0].text)
+        self.assertEqual(self.session.messages(OUTSIDER), [])
+
+        task = self.store.one("SELECT id FROM edu_tasks")["id"]
+        await self.choose(STUDENT, f"edu:brief:{task}:4")
+        await self.send(STUDENT, "Презентация, конкуренты, главное проверяемые источники")
+        self.assertNotIn("Gamma", self.session.messages(STUDENT)[-1].text)
+        confirm = self.session.messages(STUDENT)[-1].reply_markup.inline_keyboard[0][0].callback_data
+        await self.choose(STUDENT, confirm)
+        self.assertTrue(any("Gamma Plus" in msg.text for msg in self.session.messages(STUDENT)))
+        self.assertTrue(any("Что нужно сделать: Сравнить трёх конкурентов" in msg.text
+                            for msg in self.session.messages(STUDENT)))
+        self.assertFalse(self.store.assigned(task, 4, STUDENT)["done"])
+
+        await self.choose(OTHER, f"edu:tutor:{task}:1")
+        await self.send(OTHER, "Сравнил цены по категориям")
+        self.assertTrue(self.store.assigned(task, 1, OTHER)["done"])
+        self.assertEqual(self.nlp.tutor.await_args.args[0], "Сравнить цены")
+        reopened = HomeworkStore(self.path)
+        try:
+            self.assertEqual(reopened.assigned(task, 4, STUDENT)["assignee"], STUDENT)
+            self.assertTrue(reopened.assigned(task, 1, OTHER)["done"])
+        finally:
+            reopened.close()
+
+    async def test_new_semester_keeps_membership_and_requires_a_new_schedule(self):
+        code = await self.configure()
+        await self.register(code, STUDENT)
+        first = self.store.period_rows(GROUP)[0]
+        start = date.fromisoformat(first["end"]) + timedelta(days=1)
+        await self.send(OWNER, f"/edu_semester {code}")
+        await self.send(OWNER, f"Вуз | Маркетинг | M-31 | 3 | 6 | {start} | "
+                              f"{start+timedelta(days=120)} | UTC | 00:00 | уточнять")
+        await self.send(OWNER, "/edu_confirm")
+        self.assertEqual(len(self.store.period_rows(GROUP)), 1)
+        self.nlp.schedule.return_value = StudySchedule(lessons=[Lesson(subject="Аналитика", weekday=2, at="09:00")])
+        await self.send(OWNER, "Вторник 09:00 Аналитика")
+        await self.send(OWNER, "/edu_confirm")
+        new = self.agent.period(GROUP, datetime.combine(start, datetime.min.time(), timezone.utc))
+        self.assertEqual(json.loads(new["profile"])["semester"], 6)
+        self.assertEqual(json.loads(new["schedule"])[0]["subject"], "Аналитика")
+        self.assertEqual(json.loads(first["profile"])["semester"], 5)
+        self.assertTrue(self.store.one("SELECT 1 FROM edu_students WHERE chat=? AND user=?", GROUP, STUDENT))
+
+    async def test_unresolved_deadline_stays_in_draft(self):
+        await self.configure()
+        self.nlp.assignment.return_value = Assignment(
+            is_homework=True, subject="Маркетинг", parts=[Part(number=1, text="Пример")],
+            due_type="unclear", questions=["Когда сдавать?"],
+        )
+        await self.send(OWNER, "/task Маркетинг", GROUP)
+        self.assertEqual(self.store.one("SELECT status FROM edu_tasks")["status"], "draft")
+        self.assertIn("Когда сдавать?", self.session.messages(GROUP)[-1].text)
+        self.assertFalse(self.store.all("SELECT * FROM edu_parts"))
+
+
+class ScheduleTests(unittest.TestCase):
+    def test_schedule_alternation_and_non_matching_subject(self):
+        zone = ZoneInfo("Europe/Moscow")
+        since, until = date(2026, 11, 2), date(2026, 11, 30)
+        lessons = [Lesson(subject="Маркетинг", weekday=4, at="10:00", weeks="even")]
+        now = datetime(2026, 11, 3, 10, tzinfo=zone)
+        self.assertEqual(next_lesson(lessons, "маркетинг", now, since, until, zone),
+                         datetime(2026, 11, 12, 10, tzinfo=zone))
+        self.assertIsNone(next_lesson(lessons, "Физика", now, since, until, zone))
+
+    def test_local_quota_persists(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "quota.db"
+            store = HomeworkStore(path)
+            try:
+                self.assertTrue(store.reserve_model_request(1))
+            finally:
+                store.close()
+            restored = HomeworkStore(path)
+            try:
+                self.assertFalse(restored.reserve_model_request(1))
+            finally:
+                restored.close()
+
+    def test_deadlines_and_claims(self):
+        profile = profile_from_text("Вуз | Маркетинг | М-31 | 3 | 5 | 2026-11-01 | 2026-12-30 | UTC | 09:00 | к паре")
+        self.assertEqual((profile["course"], profile["semester"]), (3, 5))
+        period = {"profile": json.dumps(profile), "start": profile["start"], "end": profile["end"],
+                  "schedule": json.dumps([{"subject":"Тест", "weekday":4,"at":"10:00"}])}
+        now = datetime(2026, 11, 3, 10, tzinfo=timezone.utc)
+        explicit = Assignment(is_homework=True, subject="Тест", due_type="explicit", due_at=now + timedelta(days=1))
+        self.assertEqual(deadline_for(explicit, period, now), (now + timedelta(days=1), "explicit"))
+        next_class = Assignment(is_homework=True, subject="Тест")
+        self.assertEqual(deadline_for(next_class, period, now),
+                         (datetime(2026, 11, 5, 10, tzinfo=timezone.utc), "schedule"))
+        self.assertEqual(claim_number("Я четвёртый беру"), 4)
+        self.assertEqual(claim_number("Я беру №2."), 2)
+        self.assertIsNone(claim_number("беру кофе"))
+        self.assertIn("Gamma", tools_for("слайды pptx"))
+        self.assertIn("Microsoft 365", tools_for("таблица Excel"))
+
+
+if __name__ == "__main__":
+    unittest.main()
