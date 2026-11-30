@@ -21,7 +21,7 @@ from aiogram.types import (
 
 from core.llm import LLMError
 from homework.agent import ADMINS, ASSIGNMENT_HINT, HomeworkAgent, discipline_options, profile_from_text, text_preview
-from homework.nlp import Assignment, Brief, NLPResponseError, Part, claim_number, week_parity
+from homework.nlp import Assignment, Brief, NLPResponseError, Part, claim_number, photo_parts, photo_sections, week_parity
 from homework.privacy import AGREEMENT_VERSION, PRIVACY, TERMS
 from homework.schedule_knitu import is_knitu, is_knitu_group_url, load_schedule as load_knitu_schedule
 from homework.schedule_web import date_in_text, fetch_timetable, group_in_text, search_timetable, timetable_excerpt
@@ -947,7 +947,7 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
         owner = store.one("SELECT owner FROM edu_groups WHERE id=?", chat)
         return bool(owner and owner["owner"] == user and await agent.member(chat, user, admin=True))
 
-    @router.callback_query(F.data.regexp(r"^edu:draft:(?:subject|page|next):\d{1,15}:\d{1,3}$"))
+    @router.callback_query(F.data.regexp(r"^edu:draft:(?:ocr|subject|page|next):\d{1,15}:\d{1,3}$"))
     async def draft_click(call: CallbackQuery):
         if not call.message or call.message.chat.type not in {ChatType.GROUP, ChatType.SUPERGROUP}:
             await call.answer("Выберите вариант в группе задания.", show_alert=True)
@@ -966,7 +966,11 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
                 await call.answer("Выбор доступен автору задания или владельцу группы.", show_alert=True)
                 return
             await call.answer()
-            if state["stage"] == "subject" and action == "page":
+            if state["stage"] == "photo_review" and action == "ocr":
+                sections = photo_sections(row["source_text"])
+                if 0 <= selection < len(sections) <= 8:
+                    await approve_photo(row, author, sections[selection][1])
+            elif state["stage"] == "subject" and action == "page":
                 await task_subjects(row, author, data, selection)
             elif state["stage"] == "subject" and action == "subject":
                 if selection >= len(data["options"]):
@@ -978,9 +982,11 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
                 except (LLMError, TimeoutError, ValueError):
                     # An explicitly submitted condition is still usable even without model metadata.
                     parsed = Assignment(is_homework=True)
+                parts = ([Part.model_validate(part) for part in data["verified_parts"]]
+                         if "verified_parts" in data else parsed.parts)
                 task = parsed.model_copy(update={
                     "is_homework": True, "subject": option["subject"],
-                    "parts": parsed.parts or [Part(number=1, text=row["source_text"])], "questions": [],
+                    "parts": parts or [Part(number=1, text=row["source_text"])], "questions": [],
                 })
                 data["lesson_kind"] = option["kind"]
                 await publish_or_deadline(row, author, data, task)
@@ -997,7 +1003,7 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
         chat, user = message.chat.id, message.from_user.id
         draft = store.one(
             "SELECT d.task FROM edu_task_intake d JOIN edu_tasks t ON t.id=d.task "
-            "WHERE t.chat=? AND t.status='draft' AND d.prompt=? AND d.stage IN ('body','deadline')",
+            "WHERE t.chat=? AND t.status='draft' AND d.prompt=? AND d.stage IN ('body','photo_review','deadline')",
             chat, reply.message_id,
         )
         if not draft:
@@ -1010,12 +1016,21 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
             if not await task_author(chat, state["author"], user):
                 return True
             try:
-                if state["stage"] == "body":
+                if state["stage"] in {"body", "photo_review"}:
                     text = await agent.read_message(message)
                     if not text:
                         raise ValueError("Пришлите условие текстом или приложите читаемое фото.")
                     store.write("UPDATE edu_tasks SET source_text=? WHERE id=?", text, row["id"])
-                    await start_subject_selection(row, state["author"], data)
+                    if message.photo or message.document:
+                        await review_photo(row, state["author"], text)
+                    elif state["stage"] == "photo_review":
+                        sections = photo_sections(text)
+                        if len(sections) == 1:
+                            await approve_photo(row, state["author"], sections[0][1])
+                        else:
+                            await review_photo(row, state["author"], text)
+                    else:
+                        await start_subject_selection(row, state["author"], data)
                 else:
                     value = (message.text or "").strip()
                     try:
@@ -1026,6 +1041,8 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
                         update={"due_type": "explicit", "due_at": due}
                     )
                     await publish_or_deadline(row, state["author"], data, assignment)
+            except TimeoutError:
+                await answer(message, "Распознавание заняло слишком много времени. Пришлите фото ещё раз или вставьте условие текстом.")
             except ValueError as exc:
                 await answer(message, str(exc))
         return True
@@ -1062,6 +1079,39 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
         data["options"] = options
         await task_subjects(row, author, data)
 
+    async def review_photo(row, author, text):
+        sections = photo_sections(text)
+        if not sections:
+            raise ValueError("Пришлите текст задания или более чёткий снимок.")
+        rows = []
+        if len(sections) <= 8:
+            for index, (date_label, body) in enumerate(sections):
+                label = f"Список {index + 1}" + (f" · {date_label}" if date_label else "")
+                preview = f"{label}\n{body}"
+                for start in range(0, len(preview), 3500):
+                    await agent.tell(row["chat"], preview[start:start + 3500])
+                button = label if len(sections) > 1 else "Текст верный"
+                rows.append(((button, f"edu:draft:ocr:{row['id']}:{index}"),))
+        question = ("Фото ещё не опубликовано как задание. Проверьте текст и номера пунктов."
+                    if rows else "На фото найдено слишком много отдельных списков.")
+        if len(rows) > 1:
+            question += " Выберите нужный список."
+        question += " Если есть ошибки, ответьте на это сообщение исправленным текстом или пришлите обрезанный снимок."
+        prompt = await agent.tell(
+            row["chat"], question,
+            reply_markup=buttons(*rows) if rows else None,
+            reply_parameters=ReplyParameters(message_id=row["source"], allow_sending_without_reply=True),
+        )
+        store.save_intake(row["id"], author, "photo_review", {}, prompt.message_id)
+
+    async def approve_photo(row, author, text):
+        parts = photo_parts(text)
+        if len(parts) > 30:
+            await agent.tell(row["chat"], "В списке больше 30 пунктов. Пришлите его отдельными заданиями.")
+            return
+        store.write("UPDATE edu_tasks SET source_text=? WHERE id=?", text, row["id"])
+        await start_subject_selection(row, author, {"verified_parts": [part.model_dump() for part in parts]})
+
     async def intake(message, *, forced):
         chat = message.chat.id
         period = agent.period(chat, message.date)
@@ -1069,7 +1119,9 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
             if forced:
                 await answer(message, "Нужно подтверждённое расписание активного семестра. Обратитесь к владельцу группы.")
             return
-        original = message.reply_to_message if forced and message.reply_to_message else message
+        original = (message.reply_to_message if forced and message.reply_to_message
+                    and not (message.photo or message.document) else message)
+        from_image = bool(original.photo or original.document)
         source = original.message_id
         stored = store.one("SELECT * FROM edu_tasks WHERE chat=? AND source=?", chat, source)
         if stored and (stored["status"] != "draft" or not forced):
@@ -1089,7 +1141,7 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
                 text = re.sub(r"(?m)^/task(?:@\w+)?(?=\s|$)[ \t]*", "", text).strip()[:12000]
             if not forced and not text:
                 return
-            if not forced and (original.photo or original.document) and not (
+            if not forced and from_image and not (
                 ASSIGNMENT_HINT.search(text) or re.search(r"(?m)^\s*\d{1,2}[).]\s+", text)
             ):
                 return
@@ -1103,11 +1155,17 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
                 store.save_intake(row["id"], author, "body", {}, prompt.message_id)
                 return
             if forced:
-                await start_subject_selection(row, author)
+                if from_image:
+                    await review_photo(row, author, text)
+                else:
+                    await start_subject_selection(row, author)
                 return
             parsed = await agent.parse_task(row, text, forced=False)
             if parsed.is_homework:
-                await start_subject_selection(row, author, {"assignment": parsed.model_dump(mode="json")})
+                if from_image:
+                    await review_photo(row, author, text)
+                else:
+                    await start_subject_selection(row, author, {"assignment": parsed.model_dump(mode="json")})
             else:
                 store.write("UPDATE edu_tasks SET status='ignored' WHERE id=? AND status='draft'", row["id"])
         except (LLMError, TimeoutError):
@@ -1138,12 +1196,21 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
                 "WHERE t.chat=? AND t.status='open' AND t.due>=? AND p.number=? LIMIT 2",
                 chat, datetime.now(timezone.utc).isoformat(), number,
             )
+            if not options:
+                await answer(message, f"Пункт {number} не найден среди заданий с действующим сроком. "
+                                      "Проверь номера на карточке или открой /edu_tasks.")
+                return
             row = options[0] if len(options) == 1 else None
         if not row:
             await answer(message, "Ответь на карточку конкретной работы или исходное задание, например: «Я беру 1».")
             return
+        if not store.one("SELECT 1 FROM edu_parts WHERE task=? AND number=?", row["id"], number):
+            available = store.all("SELECT number FROM edu_parts WHERE task=? ORDER BY number", row["id"])
+            numbers = ", ".join(str(part["number"]) for part in available)
+            await answer(message, f"В задании #{row['id']} нет пункта {number}. Номера на карточке: {numbers}.")
+            return
         if not store.take(chat, row["id"], number, user):
-            await answer(message, "Пункт уже занят или отсутствует. Выбери другой или попроси владельца изменить назначение.")
+            await answer(message, "Пункт уже занят. Выбери другой или попроси владельца изменить назначение.")
             return
         await answer(message, f"Записал пункт №{number} по дисциплине «{row['subject']}».")
         await agent.deliver_new(chat, row["id"], number, user)

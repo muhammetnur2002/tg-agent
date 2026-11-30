@@ -2,17 +2,20 @@
 from __future__ import annotations
 
 import asyncio
+import csv
 import json
 import logging
 import re
 from collections.abc import Callable
 from datetime import date, datetime, time, timedelta
+from io import BytesIO, StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Annotated, Literal
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field, StringConstraints, ValidationError, model_validator
+from PIL import Image, ImageChops, ImageFilter, ImageOps, UnidentifiedImageError
 
 from core.llm import LLM, LLMError, parse_json
 
@@ -61,6 +64,49 @@ class StudySchedule(BaseModel):
 class Part(BaseModel):
     number: int = Field(ge=1, le=99)
     text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=12000)]
+
+
+NUMBERED_LINE = re.compile(r"^\s*(?:№\s*)?([1-9][0-9]?)[.)]\s+(.+)$")
+DATE_HEADING = re.compile(r"^\s*(\d{1,2})\s*[./]\s*(\d{1,2})\s*[./]\s*(\d{4})\s*$")
+
+
+def photo_sections(text: str) -> list[tuple[str, str]]:
+    sections = []
+    heading = ""
+    lines = []
+    previous = 0
+    for line in text.splitlines():
+        number = NUMBERED_LINE.fullmatch(line)
+        dated = DATE_HEADING.fullmatch(line)
+        if (dated and lines) or (number and int(number[1]) <= previous):
+            sections.append((heading, "\n".join(lines).strip()))
+            heading, lines, previous = "", [], 0
+        if dated:
+            heading = f"{int(dated[1]):02}.{int(dated[2]):02}.{dated[3]}"
+        elif line.strip():
+            lines.append(line)
+            if number:
+                previous = int(number[1])
+    if lines:
+        sections.append((heading, "\n".join(lines).strip()))
+    return sections
+
+
+def photo_parts(text: str) -> list[Part]:
+    parts = []
+    number = None
+    lines = []
+    for line in text.splitlines():
+        match = NUMBERED_LINE.fullmatch(line)
+        if match:
+            if number is not None:
+                parts.append(Part(number=number, text="\n".join(lines)))
+            number, lines = int(match[1]), [match[2]]
+        elif number is not None:
+            lines.append(line)
+    if number is not None:
+        parts.append(Part(number=number, text="\n".join(lines)))
+    return parts or [Part(number=1, text=text)]
 
 
 class Assignment(BaseModel):
@@ -243,26 +289,81 @@ class HomeworkNLP:
             task=task, context=context, previous=previous, reply=reply,
         )
 
+def prepare_photo(data: bytes, original: Path, enhanced: Path) -> None:
+    try:
+        with Image.open(BytesIO(data)) as photo:
+            if photo.width * photo.height > 24_000_000:
+                raise ValueError("Изображение слишком большое. Пришлите обрезанный снимок задания.")
+            image = ImageOps.exif_transpose(photo).convert("L")
+    except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as exc:
+        raise ValueError("Пришлите читаемый JPG или PNG.") from exc
+    image.thumbnail((2600, 2600), Image.Resampling.LANCZOS)
+    if max(image.size) < 1700:
+        factor = min(2, 1700 / max(image.size))
+        image = image.resize(tuple(round(dimension * factor) for dimension in image.size), Image.Resampling.LANCZOS)
+    image.save(original)
+    sample = image.copy()
+    sample.thumbnail((420, 420), Image.Resampling.LANCZOS)
+    edges = ImageChops.subtract(sample.filter(ImageFilter.GaussianBlur(2)), sample)
+
+    def horizontal_score(angle: int) -> int:
+        rotated = edges.rotate(angle, resample=Image.Resampling.BILINEAR)
+        projection = rotated.resize((1, rotated.height), Image.Resampling.BOX)
+        rows = list(projection.getdata())
+        return sum((row - previous) ** 2 for row, previous in zip(rows[1:], rows))
+
+    angle = max(range(-16, 17, 2), key=horizontal_score)
+    if horizontal_score(angle) < horizontal_score(0) * 1.15:
+        angle = 0
+    result = ImageOps.autocontrast(image.rotate(angle, Image.Resampling.BICUBIC,
+                                                expand=True, fillcolor=255), cutoff=1)
+    result.save(enhanced)
+
+
+async def ocr_candidate(path: Path, languages: str, mode: str) -> tuple[float, str]:
+    try:
+        process = await asyncio.create_subprocess_exec(
+            "tesseract", str(path), "stdout", "-l", languages, "--psm", mode, "-c", "tessedit_create_tsv=1",
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        )
+    except FileNotFoundError as exc:
+        raise ValueError("Распознавание фото требует установленного Tesseract.") from exc
+    try:
+        output, _ = await asyncio.wait_for(process.communicate(), timeout=24)
+    except (TimeoutError, asyncio.CancelledError):
+        if process.returncode is None:
+            process.kill()
+        await process.wait()
+        raise
+    if process.returncode:
+        return 0, ""
+    score = 0.0
+    lines: dict[tuple[str, ...], list[str]] = {}
+    for row in csv.DictReader(StringIO(output.decode("utf-8", errors="replace")),
+                              delimiter="\t", quoting=csv.QUOTE_NONE):
+        if row.get("level") != "5" or not (row.get("text") or "").strip():
+            continue
+        word = row["text"].strip()
+        key = tuple(row[name] for name in ("page_num", "block_num", "par_num", "line_num"))
+        lines.setdefault(key, []).append(word)
+        score += max(0, float(row["conf"]) - 45) * min(len(word), 20)
+    text = "\n".join(" ".join(words) for words in lines.values())
+    return score, text
+
+
 async def read_image(data: bytes, languages: str) -> str:
     if not data or len(data) > 8 * 1024 * 1024:
         raise ValueError("Изображение должно быть меньше 8 МБ.")
     with TemporaryDirectory(prefix="tg-homework-") as directory:
-        path = Path(directory) / "input-image"
-        path.write_bytes(data)
-        try:
-            process = await asyncio.create_subprocess_exec(
-                "tesseract", str(path), "stdout", "-l", languages,
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
-            )
-        except FileNotFoundError as exc:
-            raise ValueError("Распознавание фото требует установленного Tesseract.") from exc
-        try:
-            output, _ = await asyncio.wait_for(process.communicate(), timeout=25)
-        except (TimeoutError, asyncio.CancelledError):
-            process.kill()
-            await process.wait()
-            raise
-    text = output.decode("utf-8", errors="replace").strip()
-    if process.returncode or len(text) < 8:
+        original, enhanced = (Path(directory) / name for name in ("original.png", "enhanced.png"))
+        await asyncio.to_thread(prepare_photo, data, original, enhanced)
+        # Documents and angled photographs favor different page layouts.
+        candidates = await asyncio.gather(ocr_candidate(original, languages, "3"),
+                                          ocr_candidate(enhanced, languages, "6"), return_exceptions=True)
+        readable = [candidate for candidate in candidates if isinstance(candidate, tuple)]
+        if not readable:
+            raise candidates[0]
+        _, text = max(readable)
+    if len(text) < 8:
         raise ValueError("Фото не удалось прочитать. Пришлите более чёткое фото или текст.")
     return text[:12000]

@@ -491,14 +491,31 @@ class HomeworkFlow(unittest.IsolatedAsyncioTestCase):
             await self.register(code, user)
         self.assertFalse(self.store.one("SELECT 1 FROM edu_students WHERE user=?", OUTSIDER))
 
-        self.agent.read_message = AsyncMock(return_value="/task Маркетинг. 1. Сравнить цены. 4. Анализ конкурентов.")
+        self.agent.read_message = AsyncMock(return_value=(
+            "/task Маркетинг\n5. Предыдущий список\n6. Его продолжение\n30.11.2026\n"
+            "1. Сравнить цены\n4. Анализ конкурентов"
+        ))
+        self.nlp.assignment.return_value = self.nlp.assignment.return_value.model_copy(update={
+            "parts": [Part(number=1, text="Ошибочно перенумерованный пункт")],
+        })
         photo = await self.send(OWNER, "/task Маркетинг", GROUP, photo=True)
         self.assertTrue(self.agent.read_message.await_args.args[0].photo)
         await self.send(OWNER, "/task", GROUP, reply=photo)
         self.nlp.assignment.assert_not_awaited()
+        task = self.store.one("SELECT id,status FROM edu_tasks")
+        state, _ = self.store.intake_state(task["id"])
+        self.assertEqual(task["status"], "draft")
+        self.assertEqual(state["stage"], "photo_review")
+        self.assertIn("Список 2 · 30.11.2026", str(self.session.messages(GROUP)[-1].reply_markup))
+        await self.choose(STUDENT, f"edu:draft:ocr:{task['id']}:1", chat=GROUP, message_id=state["prompt"])
+        self.assertEqual(self.store.intake_state(task["id"])[0]["stage"], "photo_review")
+        await self.choose(OWNER, f"edu:draft:ocr:{task['id']}:1", chat=GROUP, message_id=state["prompt"])
         await self.select_discipline()
         self.assertEqual(self.nlp.assignment.await_count, 1)
+        self.assertNotIn("Предыдущий список", self.nlp.assignment.await_args.args[0])
         self.assertIn("«Я беру 1»", self.session.messages(GROUP)[-1].text)
+        await self.send(STUDENT, "Я беру 5", GROUP, reply=photo)
+        self.assertIn("нет пункта 5", self.session.messages(GROUP)[-1].text)
         await self.send(STUDENT, "Я беру 4", GROUP, reply=photo)
         student_delivery = self.session.messages(STUDENT)[-1]
         self.assertIn("Анализ конкурентов", student_delivery.text)

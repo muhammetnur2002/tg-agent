@@ -122,6 +122,7 @@ class HomeworkAgent:
         self.owners = owners
         self.ocr_languages = ocr_languages
         self.intake = asyncio.Semaphore(3)
+        self.ocr_slots = asyncio.Semaphore(1)
         self.dialog_locks: dict[int, asyncio.Lock] = {}
         self.delivery_lock = asyncio.Lock()
         self.task_locks: dict[int, asyncio.Lock] = {}
@@ -157,7 +158,8 @@ class HomeworkAgent:
                 raise ValueError("Фото должно быть меньше 8 МБ.")
             image = BytesIO()
             await self.bot.download(attachment, destination=image, timeout=20)
-            text += "\n" + await read_image(image.getvalue(), self.ocr_languages)
+            async with self.ocr_slots:
+                text += "\n" + await read_image(image.getvalue(), self.ocr_languages)
         return text.strip()[:12000]
 
     async def confirm_schedule(self, user, data):
