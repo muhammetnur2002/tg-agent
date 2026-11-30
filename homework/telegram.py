@@ -898,7 +898,7 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
             )
             row = options[0] if len(options) == 1 else None
         if not row:
-            await answer(message, "Ответь «Я беру №…» на карточку конкретной работы или исходное задание.")
+            await answer(message, "Ответь на карточку конкретной работы или исходное задание, например: «Я беру 1».")
             return
         if not store.take(chat, row["id"], number, user):
             await answer(message, "Пункт уже занят или отсутствует. Выбери другой или попроси владельца изменить назначение.")

@@ -314,12 +314,13 @@ class HomeworkFlow(unittest.IsolatedAsyncioTestCase):
         self.nlp.assignment.assert_not_awaited()
         await self.select_discipline()
         self.assertEqual(self.nlp.assignment.await_count, 1)
-        await self.send(STUDENT, "Я четвёртый беру", GROUP, reply=photo)
+        self.assertIn("«Я беру 1»", self.session.messages(GROUP)[-1].text)
+        await self.send(STUDENT, "Я беру 4", GROUP, reply=photo)
         student_delivery = self.session.messages(STUDENT)[-1]
         self.assertIn("Анализ конкурентов", student_delivery.text)
         await self.send(OTHER, "Я беру №4", GROUP, reply=photo)
         self.assertIn("уже занят", self.session.messages(GROUP)[-1].text)
-        await self.send(OTHER, "Я первый беру", GROUP, reply=photo)
+        await self.send(OTHER, "я беру 1", GROUP, reply=photo)
         self.assertIn("Сравнить цены", self.session.messages(OTHER)[-1].text)
 
         now = datetime.now(timezone.utc)

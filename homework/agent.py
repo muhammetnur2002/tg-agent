@@ -222,7 +222,7 @@ class HomeworkAgent:
             "Затем выберите дисциплину и тип занятия из расписания. Срок можно указать датой "
             "или словами «к следующей паре». "
             "Можно прикрепить фото или ответить командой /task на фото.\n"
-            "Чтобы взять пункт, ответьте на карточку или исходное задание: «Я беру №4».\n"
+            "Чтобы взять пункт, ответьте на карточку или исходное задание: «Я беру 1».\n"
             f"Для личных напоминаний откройте https://t.me/{bot.username}?start=edu_{group['code']} "
             f"или введите /edu_join {group['code']} в личке. Агент проверит членство.",
             disable_web_page_preview=True,
@@ -278,7 +278,7 @@ class HomeworkAgent:
                 lesson_label = f" ({lesson_kind})" if lesson_kind else ""
                 await self.tell(chat, f"Задание #{task_id} · {task['subject']}{lesson_label}\nСрок: {due:%d.%m.%Y %H:%M} "
                                 f"({zone})\n{content}\n"
-                                "Чтобы взять пункт, ответьте на эту карточку: «Я беру №4».")
+                                f"Чтобы взять пункт, ответьте на эту карточку: «Я беру {parts[0]['number']}».")
                 self.store.mark_sent(chat, chat, "announcement", marker)
             for part in parts:
                 if len(parts) == 1 or part["assignee"] is not None:
