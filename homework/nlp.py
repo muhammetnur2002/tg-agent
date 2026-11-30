@@ -127,7 +127,7 @@ class HomeworkNLP:
 
     async def parse(self, schema, instruction: str, **data):
         if not self.reserve():
-            raise LLMError("Локальный лимит бесплатных запросов исчерпан.")
+            raise LLMError("Локальный лимит запросов учебного агента исчерпан.")
         raw = await asyncio.wait_for(
             self.llm.complete(
                 self.model,

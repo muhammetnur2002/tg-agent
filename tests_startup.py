@@ -19,11 +19,16 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
     async def test_active_webhook_blocks_cutover(self):
         await self.run_homework(webhook=True)
 
-    async def run_homework(self, *, webhook):
+    async def test_yandex_homework_needs_no_openrouter_key(self):
+        await self.run_homework(webhook=False, provider="yandex")
+
+    async def run_homework(self, *, webhook, provider=None):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "agent.db"
             config = MagicMock(
-                proxy_url="", bot_token="test-bot-token", openrouter_key="test-key",
+                proxy_url="", bot_token="test-bot-token",
+                openrouter_key="" if provider == "yandex" else "test-openrouter-key",
+                yandex_key="test-yandex-key", yandex_folder="test-folder",
                 admin_id=100, tz=ZoneInfo("UTC"), db_path=path,
             )
             bot = MagicMock()
@@ -36,6 +41,8 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
             dispatcher.start_polling = AsyncMock()
             scheduler = MagicMock(running=False)
             flags = {"HOMEWORK_ENABLED": "true", "EDITORIAL_ENABLED": "false"}
+            if provider:
+                flags["HOMEWORK_LLM_PROVIDER"] = provider
             with (
                 patch.dict(os.environ, flags, clear=True),
                 patch.object(main, "cfg", config),
@@ -45,6 +52,7 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(main, "AsyncIOScheduler", return_value=scheduler),
                 patch.object(main, "DB") as editorial_db,
                 patch.object(main, "build_llm") as llm,
+                patch.object(main, "HomeworkNLP", wraps=main.HomeworkNLP) as nlp,
                 patch.object(main, "build_schedule") as editorial_schedule,
             ):
                 if webhook:
@@ -60,7 +68,12 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(dispatcher.include_router.call_args.args[0].name, "homework")
                     self.assertEqual(scheduler.add_job.call_args.kwargs["id"], "homework_remind")
                     scheduler.start.assert_called_once()
-                    llm.assert_called_once_with("openrouter", config.openrouter_key)
+                    if provider == "yandex":
+                        llm.assert_called_once_with("yandex", config.yandex_key)
+                        self.assertEqual(nlp.call_args.args[1], "gpt://test-folder/yandexgpt-lite/latest")
+                    else:
+                        llm.assert_called_once_with("openrouter", config.openrouter_key)
+                        self.assertEqual(nlp.call_args.args[1], "openrouter/free")
                     self.assertTrue(path.is_file())
                 config.validate.assert_not_called()
                 editorial_schedule.assert_not_called()

@@ -131,9 +131,25 @@ async def main() -> None:
 
     owners: set[int] = set()
     daily_limit = 0
+    homework_provider = ""
+    homework_key = ""
+    homework_model = ""
     if homework_enabled:
-        if not cfg.bot_token or not cfg.openrouter_key:
-            raise ValueError("Для учебного агента нужны BOT_TOKEN и OPENROUTER_API_KEY.")
+        if not cfg.bot_token:
+            raise ValueError("Для учебного агента нужен BOT_TOKEN.")
+        homework_provider = os.getenv("HOMEWORK_LLM_PROVIDER", "openrouter").strip().lower()
+        if homework_provider == "openrouter":
+            homework_key = cfg.openrouter_key
+            if not homework_key:
+                raise ValueError("Для учебного режима OpenRouter нужен OPENROUTER_API_KEY.")
+            homework_model = "openrouter/free"
+        elif homework_provider == "yandex":
+            homework_key = cfg.yandex_key
+            if not homework_key or not cfg.yandex_folder:
+                raise ValueError("Для учебного режима YandexGPT нужны YANDEX_API_KEY и YANDEX_FOLDER_ID.")
+            homework_model = f"gpt://{cfg.yandex_folder}/yandexgpt-lite/latest"
+        else:
+            raise ValueError("HOMEWORK_LLM_PROVIDER должен быть openrouter или yandex.")
         owners = {int(user.strip()) for user in os.getenv("HOMEWORK_OWNER_IDS", "").split(",")
                   if user.strip()}
         if cfg.admin_id:
@@ -166,13 +182,14 @@ async def main() -> None:
                     "Telegram Trigger или удалите webhook на стороне владельца перед включением polling."
                 )
             homework_store = HomeworkStore(cfg.db_path)
-            free_llm = build_llm("openrouter", cfg.openrouter_key)
+            homework_llm = build_llm(homework_provider, homework_key)
             homework = HomeworkAgent(
                 bot, homework_store,
-                HomeworkNLP(free_llm, "openrouter/free", lambda: homework_store.reserve_model_request(daily_limit)),
+                HomeworkNLP(homework_llm, homework_model, lambda: homework_store.reserve_model_request(daily_limit)),
                 owners, os.getenv("HOMEWORK_OCR_LANGUAGES", "rus+eng"),
             )
             dp.include_router(build_homework_router(homework, cfg.admin_id if editorial_enabled else 0))
+            log.info("Провайдер учебного агента: %s", homework_provider)
             scheduler.add_job(
                 homework.remind, IntervalTrigger(minutes=2), id="homework_remind",
                 coalesce=True, max_instances=1, next_run_time=datetime.now(cfg.tz),
