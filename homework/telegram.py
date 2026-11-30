@@ -22,7 +22,7 @@ from aiogram.types import (
 from core.llm import LLMError
 from homework.agent import ADMINS, ASSIGNMENT_HINT, HomeworkAgent, profile_from_text, text_preview
 from homework.nlp import Brief, claim_number, week_parity
-from homework.schedule_web import date_in_text, fetch_timetable, group_in_text, search_timetable
+from homework.schedule_web import date_in_text, fetch_timetable, group_in_text, search_timetable, timetable_excerpt
 
 PRIVATE = F.chat.type == ChatType.PRIVATE
 GROUP = F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP})
@@ -77,6 +77,8 @@ def schedule_preview(schedule, profile, tomorrow):
     days = ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
     labels = {"odd": "Нечётная неделя", "even": "Чётная неделя"}
     start, end = (date.fromisoformat(profile[field]) for field in ("start", "end"))
+    schedule_start = max(start, schedule.valid_from or start)
+    schedule_end = min(end, schedule.valid_until or end)
     parity = week_parity(tomorrow, start, schedule.week_reference, schedule.reference_parity)
     alternating = any(lesson.weeks != "all" for lesson in schedule.lessons)
     ordered = sorted(schedule.lessons, key=lambda item: (item.weekday, item.at, item.subject))
@@ -89,6 +91,8 @@ def schedule_preview(schedule, profile, tomorrow):
     tomorrow_label = f"Завтра, {tomorrow:%d.%m.%Y}" + (f" · {labels[parity].lower()}" if alternating else "")
     if not start <= tomorrow <= end:
         tomorrow_lines = ["Дата за пределами этого семестра."]
+    elif not schedule_start <= tomorrow <= schedule_end:
+        tomorrow_lines = ["Источник не покрывает эту дату."]
     else:
         tomorrow_lines = [line(item) for item in ordered
                           if item.weekday == tomorrow.isoweekday() and item.weeks in ("all", parity)]
@@ -312,7 +316,7 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
         except ValueError as exc:
             await agent.tell(user, str(exc))
 
-    async def preview_timetable(user, data, text, source=None):
+    async def preview_timetable(user, data, text, source=None, dates_match=False):
         profile = data["profile"]
         schedule = await agent.nlp.schedule(
             text, group=profile["name"], semester=f"{profile['start']} — {profile['end']}"
@@ -320,12 +324,14 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
         if schedule.questions:
             await agent.tell(user, "Уточните и пришлите полное расписание ещё раз:\n" + "\n".join(schedule.questions))
             return
-        if ((schedule.valid_from and schedule.valid_from.isoformat() > profile["start"]) or
-            (schedule.valid_until and schedule.valid_until.isoformat() < profile["end"])):
+        if ((schedule.valid_from and schedule.valid_from.isoformat() > profile["end"]) or
+            (schedule.valid_until and schedule.valid_until.isoformat() < profile["start"])):
             await agent.tell(user, "Даты в источнике не покрывают указанный семестр. Проверьте код "
                              "группы, пришлите актуальное расписание или заново укажите даты семестра.",
                              reply_markup=schedule_keyboard())
             return
+        profile["schedule_from"] = schedule.valid_from.isoformat() if schedule.valid_from else profile["start"]
+        profile["schedule_until"] = schedule.valid_until.isoformat() if schedule.valid_until else profile["end"]
         if schedule.week_reference is not None:
             profile["week_reference"] = schedule.week_reference.isoformat()
             profile["reference_parity"] = schedule.reference_parity
@@ -341,7 +347,10 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
         tomorrow = datetime.now(ZoneInfo(profile["zone"])).date() + timedelta(days=1)
         preview = schedule_preview(schedule, profile, tomorrow)
         if source:
-            preview = f"Источник расписания: {source}\n\n" + preview
+            evidence = ("Обе даты семестра найдены в источнике." if dates_match
+                        else "Код группы совпал. Обе даты семестра подтвердить по источнику не удалось. "
+                             "Проверьте указанный период перед подтверждением.")
+            preview = f"Источник расписания: {source}\n{evidence}\n\n" + preview
         for offset in range(0, len(preview), 3600):
             await agent.tell(user, preview[offset:offset + 3600], disable_web_page_preview=True)
         await agent.tell(user, "Проверьте расписание, код группы и даты семестра, затем подтвердите.",
@@ -352,12 +361,14 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
         try:
             result = await asyncio.wait_for(search_timetable(data["profile"]), timeout=40)
             if result:
-                await preview_timetable(user, data, result[1], source=result[0])
+                await preview_timetable(user, data, result[1], source=result[0], dates_match=result[2])
                 return
         except (httpx.HTTPError, OSError, LLMError, TimeoutError, ValueError):
             pass
-        await agent.tell(user, "Не нашёл открытое расписание, в котором совпадают группа и обе даты семестра. "
-                         "Проверьте код группы в вузе или пришлите скриншот. Подойдёт и публичная ссылка.",
+        profile = data["profile"]
+        await agent.tell(user, f"Не нашёл открытое расписание для группы {profile['name']} ({profile['university']}). "
+                         "Код из Telegram я сохранил. Пришлите ссылку прямо на таблицу, PDF или скриншот "
+                         "из личного кабинета. Если код группы в вузе другой, исправьте его кнопкой.",
                          reply_markup=schedule_keyboard())
 
     async def ask_student_name(user, code=""):
@@ -804,12 +815,13 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
                         except (httpx.HTTPError, OSError, TimeoutError):
                             raise ValueError("Ссылка недоступна. Пришлите расписание текстом или скриншотом.") from None
                         profile = data["profile"]
-                        if not group_in_text(profile["name"], page) or not all(
-                            date_in_text(date.fromisoformat(profile[key]), page) for key in ("start", "end")
-                        ):
-                            raise ValueError("На странице не совпадают код группы или даты семестра. "
-                                             "Проверьте их или пришлите скриншот.")
-                        await preview_timetable(user, data, page, source=link)
+                        if not group_in_text(profile["name"], page):
+                            raise ValueError("На странице не найден код группы из настроек. "
+                                             "Проверьте код или пришлите скриншот.")
+                        exact_dates = all(date_in_text(date.fromisoformat(profile[key]), page)
+                                          for key in ("start", "end"))
+                        await preview_timetable(user, data, timetable_excerpt(profile["name"], page),
+                                                source=link, dates_match=exact_dates)
                     else:
                         await preview_timetable(user, data, content)
                 elif state == "join_name":

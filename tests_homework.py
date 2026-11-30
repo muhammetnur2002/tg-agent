@@ -18,7 +18,7 @@ from aiogram.types import ChatMemberAdministrator, ChatMemberLeft, ChatMemberMem
 from homework.agent import HomeworkAgent, deadline_for, profile_from_text
 from homework.nlp import Assignment, Brief, HomeworkNLP, Lesson, LessonTurn, Part, StudySchedule, claim_number, next_lesson
 from homework.store import HomeworkStore
-from homework.schedule_web import date_in_text, group_in_text, public_hostname
+from homework.schedule_web import date_in_text, group_in_text, public_hostname, timetable_excerpt
 from homework.telegram import build_router, schedule_preview, tools_for
 
 BOT_ID = 99999
@@ -228,7 +228,7 @@ class HomeworkFlow(unittest.IsolatedAsyncioTestCase):
                 ],
                 valid_from=start, valid_until=end, week_reference=tomorrow, reference_parity="even",
             )
-            search.return_value = ("https://www.kstu.ru/timetable", f"123 {start} {end}")
+            search.return_value = ("https://www.kstu.ru/timetable", f"123 {start} {end}", True)
             await self.choose(OWNER, "edu:home:find")
             self.assertEqual(search.call_args.args[0]["name"], "123")
         preview = self.session.messages(OWNER)[-2].text
@@ -358,6 +358,28 @@ class ScheduleTests(unittest.TestCase):
                     "https://pro.example:8888/", "https://user@kpfu.ru/"):
             with self.assertRaises(ValueError):
                 public_hostname(url)
+
+    def test_public_excerpt_finds_group_late_in_source(self):
+        text = "С 01.09.2026 по 31.12.2026\n" + "другая строка " * 2500 + " Группа 341-3124: Химия, 09:00 "
+        excerpt = timetable_excerpt("341-3124", text)
+        self.assertIn("31.12.2026", excerpt)
+        self.assertIn("Группа 341-3124: Химия, 09:00", excerpt)
+        self.assertLessEqual(len(excerpt), 18000)
+
+    def test_source_can_cover_only_part_of_semester(self):
+        profile = profile_from_text("КНИТУ | Химия | 341-3124 | 3 | 5 | 2026-09-01 | 2027-01-31 | UTC | 09:00 | к паре")
+        schedule = StudySchedule(
+            lessons=[Lesson(subject="Химия", weekday=2, at="09:00")],
+            valid_from=date(2026, 9, 1), valid_until=date(2026, 12, 31),
+        )
+        self.assertIn("Вт 09:00 — Химия", schedule_preview(schedule, profile, date(2026, 12, 1)))
+        self.assertIn("Источник не покрывает эту дату", schedule_preview(schedule, profile, date(2027, 1, 5)))
+        profile["schedule_until"] = "2026-12-31"
+        period = {"profile": json.dumps(profile), "start": profile["start"], "end": profile["end"],
+                  "schedule": json.dumps([lesson.model_dump(mode="json") for lesson in schedule.lessons])}
+        data = Assignment(is_homework=True, subject="Химия", due_type="next_class")
+        self.assertEqual(deadline_for(data, period, datetime(2026, 12, 29, 10, tzinfo=timezone.utc)),
+                         (None, "schedule"))
 
     def test_local_quota_persists(self):
         with tempfile.TemporaryDirectory() as directory:

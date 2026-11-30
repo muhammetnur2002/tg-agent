@@ -15,6 +15,9 @@ from urllib.parse import parse_qs, urljoin, urlsplit
 import httpx
 
 MAX_PAGE = 700_000
+MAX_PDF = 4_000_000
+MAX_TEXT = 250_000
+BRAVE = "https://search.brave.com/search"
 SEARCH = "https://www.bing.com/search"
 BLOCKS = {"br", "div", "h1", "h2", "h3", "li", "p", "section", "tr"}
 HIDDEN = {"script", "style", "noscript", "template", "nav", "svg"}
@@ -32,6 +35,7 @@ class TimetablePage(HTMLParser):
         self.hidden = 0
         self.heading = False
         self.links = []
+        self.all_links = []
 
     def handle_starttag(self, tag, attrs):
         if tag in HIDDEN:
@@ -42,10 +46,12 @@ class TimetablePage(HTMLParser):
             self.segments.append("\n")
         if tag in ("h2", "h3"):
             self.heading = True
-        if tag == "a" and self.heading:
+        if tag == "a":
             href = dict(attrs).get("href")
             if href:
-                self.links.append(href)
+                self.all_links.append(href)
+                if self.heading:
+                    self.links.append(href)
 
     def handle_endtag(self, tag):
         if tag in HIDDEN:
@@ -76,9 +82,55 @@ def public_hostname(url: str) -> str:
     return host
 
 
-def group_in_text(group: str, text: str) -> bool:
+def group_pattern(group: str):
     pattern = r"\s*[-–—]\s*".join(re.escape(piece.strip()) for piece in re.split(r"[-–—]", group))
-    return bool(re.search(r"(?<!\w)" + pattern + r"(?!\w)", text, re.I))
+    return re.compile(r"(?<!\w)" + pattern + r"(?!\w)", re.I)
+
+
+def group_in_text(group: str, text: str) -> bool:
+    return bool(group_pattern(group).search(text))
+
+
+def timetable_excerpt(group: str, text: str) -> str:
+    matches = list(group_pattern(group).finditer(text))
+    if not matches:
+        raise ValueError("Код группы не найден в источнике.")
+    # Keep headings and the surrounding lesson rows even if the group is far below the fold.
+    if len(text) <= 18000:
+        return text
+    parts = [text[:3000]]
+    previous_end = 3000
+    for match in matches:
+        start = max(previous_end, match.start() - 1500)
+        end = min(len(text), match.end() + 5500)
+        if start >= end:
+            continue
+        parts.append(text[start:end])
+        previous_end = end
+        if sum(map(len, parts)) >= 17500:
+            break
+    return "\n…\n".join(parts)[:18000]
+
+
+async def extract_pdf(data: bytes) -> str:
+    try:
+        process = await asyncio.create_subprocess_exec(
+            "pdftotext", "-layout", "-f", "1", "-l", "25", "-", "-",
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+    except FileNotFoundError as exc:
+        raise ValueError("PDF в этой среде недоступен. Пришлите скриншот.") from exc
+    try:
+        text, _ = await asyncio.wait_for(process.communicate(data), timeout=12)
+    except (TimeoutError, asyncio.CancelledError):
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+        raise
+    if process.returncode or not text.strip():
+        raise ValueError("В PDF нет читаемого текста. Пришлите скриншот.")
+    return text.decode(errors="replace")[:MAX_TEXT]
 
 
 def date_in_text(day: date, text: str) -> bool:
@@ -87,11 +139,11 @@ def date_in_text(day: date, text: str) -> bool:
     return any(re.search(r"(?<!\d)" + re.escape(value) + r"(?!\d)", text) for value in formats)
 
 
-def provider_links(html: str, allowed: tuple[str, ...]):
+def provider_links(html: str, allowed: tuple[str, ...], *, provider=SEARCH):
     page = TimetablePage()
     page.feed(html)
-    for href in page.links:
-        parts = urlsplit(urljoin(SEARCH, href))
+    for href in page.links if provider == SEARCH else page.all_links:
+        parts = urlsplit(urljoin(provider, href))
         if parts.hostname == "www.bing.com":
             coded = parse_qs(parts.query).get("u", [""])[0]
             if not coded.startswith("a1"):
@@ -104,7 +156,9 @@ def provider_links(html: str, allowed: tuple[str, ...]):
             host = public_hostname(href)
         except ValueError:
             continue
-        if allowed and not any(host == item or host.endswith("." + item) for item in allowed):
+        if host in {"www.bing.com", "search.brave.com", "brave.com"} or (
+            allowed and not any(host == item or host.endswith("." + item) for item in allowed)
+        ):
             continue
         yield href
 
@@ -149,16 +203,20 @@ async def fetch_timetable(url: str) -> tuple[str, str]:
                     continue
                 response.raise_for_status()
                 content_type = response.headers.get("content-type", "")
-                if "html" not in content_type and "text/plain" not in content_type:
-                    raise ValueError("Страница расписания должна содержать доступный текст.")
+                is_pdf = "application/pdf" in content_type or parts.path.lower().endswith(".pdf")
+                if not is_pdf and "html" not in content_type and "text/plain" not in content_type:
+                    raise ValueError("Источник должен содержать доступный текст или PDF.")
+                limit = MAX_PDF if is_pdf else MAX_PAGE
                 data = bytearray()
                 async for chunk in response.aiter_bytes():
                     data.extend(chunk)
-                    if len(data) > MAX_PAGE:
+                    if len(data) > limit:
                         raise ValueError("Страница расписания слишком большая.")
+                if is_pdf:
+                    return url, await extract_pdf(bytes(data))
                 page = TimetablePage()
                 page.feed(data.decode(response.encoding or "utf-8", errors="replace"))
-                return url, page.text()[:18000]
+                return url, page.text()[:MAX_TEXT]
     raise ValueError("Сайт расписания возвращает слишком много перенаправлений.")
 
 
@@ -169,21 +227,34 @@ async def search_timetable(profile: dict):
     query = f'{university} расписание занятий "{profile["name"]}" {profile["start"][:4]}'
     if sites:
         query += " site:" + sites[0]
-    async with httpx.AsyncClient(timeout=10, follow_redirects=False) as client:
-        result = await client.get(SEARCH, params={"q": query})
-        result.raise_for_status()
-    candidates = list(dict.fromkeys(provider_links(result.text[:MAX_PAGE], sites)))[:4]
-    for candidate in candidates:
+    async def links(provider):
         try:
-            link, text = await fetch_timetable(candidate)
+            async with httpx.AsyncClient(timeout=8, follow_redirects=False) as client:
+                result = await client.get(provider, params={"q": query})
+                result.raise_for_status()
+            return list(provider_links(result.text[:MAX_PAGE], sites, provider=provider))
+        except (httpx.HTTPError, ValueError):
+            return []
+
+    found = await asyncio.gather(links(SEARCH), links(BRAVE))
+    candidates = list(dict.fromkeys(url for page in found for url in page))[:6]
+    if "книту" in university.casefold():
+        candidates.append("https://www.kstu.ru/www_BFgrid.jsp")
+
+    async def inspect(candidate):
+        try:
+            link, text = await asyncio.wait_for(fetch_timetable(candidate), timeout=16)
             host = public_hostname(link)
+            if sites and not any(host == item or host.endswith("." + item) for item in sites):
+                return None
+            if not group_in_text(profile["name"], text):
+                return None
+            dates_match = all(date_in_text(date.fromisoformat(profile[key]), text)
+                              for key in ("start", "end"))
+            return link, timetable_excerpt(profile["name"], text), dates_match
         except (httpx.HTTPError, OSError, ValueError, TimeoutError):
-            continue
-        if sites and not any(host == item or host.endswith("." + item) for item in sites):
-            continue
-        if not group_in_text(profile["name"], text):
-            continue
-        # Both dates must appear in the source before it can be offered as a current timetable.
-        if all(date_in_text(date.fromisoformat(profile[key]), text) for key in ("start", "end")):
-            return link, text
-    return None
+            return None
+
+    matches = [item for item in await asyncio.gather(*(inspect(url) for url in dict.fromkeys(candidates)))
+               if item is not None]
+    return next((item for item in matches if item[2]), matches[0] if matches else None)

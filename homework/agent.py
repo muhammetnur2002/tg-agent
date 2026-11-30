@@ -70,9 +70,12 @@ def deadline_for(data: Assignment, period, reference: datetime) -> tuple[datetim
         data.due_type == "unspecified" and profile["default"] == "к паре"
     )):
         lessons = [Lesson.model_validate(lesson) for lesson in json.loads(period["schedule"])]
-        return next_lesson(lessons, data.subject, reference, date.fromisoformat(period["start"]),
-                           date.fromisoformat(period["end"]), zone,
-                           date.fromisoformat(profile["week_reference"]) if profile.get("week_reference") else None,
+        start = date.fromisoformat(period["start"])
+        end = date.fromisoformat(period["end"])
+        schedule_start = max(start, date.fromisoformat(profile.get("schedule_from", period["start"])))
+        schedule_end = min(end, date.fromisoformat(profile.get("schedule_until", period["end"])))
+        return next_lesson(lessons, data.subject, reference, schedule_start, schedule_end, zone,
+                           date.fromisoformat(profile["week_reference"]) if profile.get("week_reference") else start,
                            profile.get("reference_parity")), "schedule"
     return None, "unknown"
 
