@@ -144,6 +144,47 @@ class HomeworkFlow(unittest.IsolatedAsyncioTestCase):
         await self.send(player, f"/start edu_{code}")
         await self.send(player, f"Студент {player}")
 
+    async def test_owner_menu_and_guided_setup_buttons(self):
+        await self.send(OUTSIDER, "/start")
+        outsider_menu = self.session.messages(OUTSIDER)[-1]
+        self.assertNotIn("edu:home:setup", str(outsider_menu.reply_markup))
+        await self.choose(OUTSIDER, "edu:home:setup")
+        self.assertEqual(self.store.dialog(OUTSIDER)[0], None)
+
+        await self.send(STUDENT, "/start")
+        await self.choose(STUDENT, "edu:home:tasks")
+        self.assertIn("заданий нет", self.session.messages(STUDENT)[-1].text)
+
+        # Production runs without the editorial router, so /start belongs to homework.
+        self.dispatcher = Dispatcher()
+        self.dispatcher.include_router(build_router(self.agent, editorial_admin=0))
+        await self.send(OWNER, "/start")
+        self.assertIn("edu:home:setup", str(self.session.messages(OWNER)[-1].reply_markup))
+        await self.choose(OWNER, "edu:home:setup")
+        self.assertIn("вуз", self.session.messages(OWNER)[-1].text)
+        for value in ("ВШЭ", "Маркетинг", "М-31"):
+            await self.send(OWNER, value)
+        await self.send(OWNER, "первый")
+        self.assertIn("Введите число", self.session.messages(OWNER)[-1].text)
+        await self.send(OWNER, "/start")
+        self.assertIn("edu:home:resume", str(self.session.messages(OWNER)[-1].reply_markup))
+        await self.choose(OWNER, "edu:home:resume")
+        self.assertIn("курсе", self.session.messages(OWNER)[-1].text)
+        today = datetime.now(timezone.utc).date()
+        for value in ("3", "5", str(today-timedelta(days=1)), str(today+timedelta(days=30))):
+            await self.send(OWNER, value)
+        await self.choose(OWNER, "edu:profile:7:1")
+        await self.choose(OWNER, "edu:profile:8:0")
+        await self.choose(OWNER, "edu:profile:9:1")
+        self.assertIn("обязательное расписание", self.session.messages(OWNER)[-1].text)
+        await self.send(OWNER, "Четверг 10:00 Маркетинг")
+        self.assertIn("edu:home:confirm", str(self.session.messages(OWNER)[-1].reply_markup))
+        await self.choose(OWNER, "edu:home:confirm")
+        await self.send(OWNER, "/edu_bind", GROUP)
+        profile = json.loads(self.store.period_rows(GROUP)[0]["profile"])
+        self.assertEqual((profile["university"], profile["course"], profile["semester"]), ("ВШЭ", 3, 5))
+        self.assertEqual((profile["zone"], profile["remind"], profile["default"]), ("Asia/Ashgabat", "09:00", "к паре"))
+
     async def test_group_onboarding_photo_claims_reminders_and_both_modes(self):
         code = await self.configure()
         self.assertIn(f"start=edu_{code}", self.session.messages(GROUP)[-1].text)

@@ -5,7 +5,7 @@ import asyncio
 import json
 import re
 import secrets
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from zoneinfo import ZoneInfo
 
 from aiogram import F, Router
@@ -15,17 +15,83 @@ from aiogram.filters import Command, CommandObject, Filter
 from aiogram.types import CallbackQuery, ChatMemberUpdated, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from core.llm import LLMError
-from homework.agent import ADMINS, ASSIGNMENT_HINT, PROFILE_HINT, HomeworkAgent, profile_from_text, text_preview
+from homework.agent import ADMINS, ASSIGNMENT_HINT, HomeworkAgent, profile_from_text, text_preview
 from homework.nlp import Brief, claim_number
 
 PRIVATE = F.chat.type == ChatType.PRIVATE
 GROUP = F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP})
 STUDY_STATES = {"tutor", "brief", "brief_confirm"}
-DIALOG_STATES = STUDY_STATES | {"profile", "schedule", "schedule_confirm", "join_name", "join_code"}
+DIALOG_STATES = STUDY_STATES | {"profile", "profile_steps", "schedule", "schedule_confirm", "join_name", "join_code"}
 FORMAT_NAMES = {
     "topic": "тема", "objective": "что именно сделать", "format": "формат сдачи",
     "priority": "главное требование",
 }
+
+
+PROFILE_STEPS = (
+    ("Как называется ваш вуз? Например: ВШЭ.", ()),
+    ("Какая специальность или направление? Например: Маркетинг.", ()),
+    ("Как называется учебная группа? Например: М-31.", ()),
+    ("На каком вы курсе? Напишите число.", ()),
+    ("Какой сейчас семестр? Напишите номер, например 5.", ()),
+    ("Когда начался семестр? Напишите дату ГГГГ-ММ-ДД.", ()),
+    ("Когда закончится семестр? Напишите дату ГГГГ-ММ-ДД.", ()),
+    ("Выберите часовой пояс или напишите свой в формате Europe/Moscow.",
+     (("Москва (UTC+3)", "Europe/Moscow"), ("Ашхабад (UTC+5)", "Asia/Ashgabat"))),
+    ("Во сколько отправлять дневную сводку? Выберите время или введите ЧЧ:ММ.",
+     (("09:00", "09:00"), ("18:00", "18:00"))),
+    ("Если в задании нет срока, как поступить?",
+     (("Уточнить у владельца", "уточнять"), ("Считать сроком следующую пару", "к паре"))),
+)
+SCHEDULE_REQUEST = (
+    "Теперь пришлите обязательное расписание на этот семестр текстом или фото. "
+    "Укажите дисциплины, дни, время и чередование недель, если оно есть."
+)
+
+
+def buttons(*rows):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=label, callback_data=value) for label, value in row]
+        for row in rows
+    ])
+
+
+def profile_input(step, text, answers):
+    if not text or "|" in text or len(text) > 150:
+        raise ValueError("Напишите ответ длиной до 150 символов.")
+    if step in (3, 4):
+        low, high = (1, 12) if step == 3 else (1, 24)
+        if not text.isdecimal() or not low <= int(text) <= high:
+            raise ValueError(f"Введите число от {low} до {high}.")
+    elif step in (5, 6):
+        try:
+            if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", text):
+                raise ValueError
+            day = date.fromisoformat(text)
+        except ValueError:
+            raise ValueError("Введите дату в формате ГГГГ-ММ-ДД, например 2026-09-01.") from None
+        if step == 6 and not 0 <= (day - date.fromisoformat(answers[5])).days <= 366:
+            raise ValueError("Конец семестра должен быть после начала или в тот же день, в пределах года.")
+    elif step == 7:
+        try:
+            ZoneInfo(text)
+        except (ValueError, KeyError):
+            raise ValueError("Выберите часовой пояс кнопкой или введите, например, Europe/Moscow.") from None
+    elif step == 8 and not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", text):
+        raise ValueError("Введите время в формате ЧЧ:ММ, например 09:00.")
+    elif step == 9 and text not in {"уточнять", "к паре"}:
+        raise ValueError("Выберите правило кнопкой или напишите «уточнять» либо «к паре».")
+
+
+def menu_markup(owner, can_resume):
+    rows = [
+        (("Вступить в группу", "edu:home:join"), ("Мои задания", "edu:home:tasks")),
+    ]
+    if owner:
+        rows.insert(0, (("Настроить учебную группу", "edu:home:setup"),))
+        if can_resume:
+            rows.insert(0, (("Продолжить настройку", "edu:home:resume"),))
+    return buttons(*rows)
 
 
 def tools_for(format_name: str) -> str:
@@ -89,6 +155,92 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
     async def answer(message, text, **kwargs):
         await message.answer(text, parse_mode=None, **kwargs)
 
+    async def ask_profile_step(user, answers):
+        step = len(answers)
+        prompt, options = PROFILE_STEPS[step]
+        markup = buttons(tuple(
+            (label, f"edu:profile:{step}:{index}") for index, (label, _) in enumerate(options)
+        )) if options else None
+        await agent.tell(user, f"Шаг {step + 1} из {len(PROFILE_STEPS)}. {prompt}", reply_markup=markup)
+
+    async def advance_profile(user, data, text):
+        answers = data.get("answers", [])
+        if not answers and text.count("|") == 9:
+            data["profile"] = profile_from_text(text)
+        else:
+            profile_input(len(answers), text, answers)
+            answers = [*answers, text]
+            if len(answers) < len(PROFILE_STEPS):
+                data["answers"] = answers
+                store.set_dialog(user, "profile_steps", data)
+                await ask_profile_step(user, answers)
+                return
+            data["profile"] = profile_from_text(" | ".join(answers))
+        data.pop("answers", None)
+        store.set_dialog(user, "schedule", data)
+        await agent.tell(user, SCHEDULE_REQUEST)
+
+    async def begin_profile(user, data=None):
+        store.set_dialog(user, "profile_steps", data or {})
+        await ask_profile_step(user, [])
+
+    async def finish_schedule(user):
+        state, data = store.dialog(user)
+        if state != "schedule_confirm" or user not in agent.owners:
+            await agent.tell(user, "Сначала пришлите расписание учебной группы.")
+            return
+        try:
+            await agent.confirm_schedule(user, data)
+        except ValueError as exc:
+            await agent.tell(user, str(exc))
+
+    async def ask_student_name(user, code=""):
+        store.set_dialog(user, "join_name", {"code": code})
+        await agent.tell(user, "Как тебя зовут? Напиши имя. Затем я проверю код и членство в учебной группе.")
+
+    @router.callback_query(F.data.regexp(r"^edu:(?:home:(?:setup|resume|join|tasks|confirm)|profile:[789]:[01])$"))
+    async def menu_click(call: CallbackQuery):
+        if not call.message or call.message.chat.type != ChatType.PRIVATE:
+            await call.answer("Откройте личный чат с ботом.", show_alert=True)
+            return
+        user = call.from_user.id
+        _, category, action, *index = call.data.split(":")
+        if action not in {"join", "tasks"} and user not in agent.owners:
+            await call.answer("Настройка доступна владельцу.", show_alert=True)
+            return
+        await call.answer()
+        async with agent.dialog_locks.setdefault(user, asyncio.Lock()):
+            state, data = store.dialog(user)
+            if category == "profile":
+                step = int(action)
+                if state == "profile_steps" and len(data.get("answers", [])) == step:
+                    await advance_profile(user, data, PROFILE_STEPS[step][1][int(index[0])][1])
+                else:
+                    await agent.tell(user, "Это кнопка из предыдущего шага. Продолжите настройку через /start.")
+            elif action == "setup":
+                if state == "profile_steps":
+                    await ask_profile_step(user, data.get("answers", []))
+                else:
+                    await begin_profile(user)
+            elif action == "resume":
+                if state == "profile_steps":
+                    await ask_profile_step(user, data.get("answers", []))
+                elif state in {"schedule", "schedule_confirm"}:
+                    await agent.tell(user, SCHEDULE_REQUEST, reply_markup=(
+                        buttons((("Подтвердить расписание", "edu:home:confirm"),))
+                        if state == "schedule_confirm" else None
+                    ))
+                elif state == "bind":
+                    await agent.tell(user, "Добавьте бота администратором группы и отправьте там /edu_bind.")
+                else:
+                    await begin_profile(user)
+            elif action == "confirm":
+                await finish_schedule(user)
+            elif action == "join":
+                await ask_student_name(user)
+            else:
+                await show_tasks(user)
+
     async def join(user, name, code):
         group = store.one("SELECT * FROM edu_groups WHERE code=?", code.strip().casefold())
         if not group or not await agent.member(group["id"], user):
@@ -121,16 +273,18 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
             await answer(message, "Настройку может начать только допущенный владелец группы.")
             return
         if command.command == "edu_setup":
-            store.set_dialog(user, "profile", {})
-            await answer(message, PROFILE_HINT)
+            state, data = store.dialog(user)
+            if state == "profile_steps":
+                await ask_profile_step(user, data.get("answers", []))
+            else:
+                await begin_profile(user)
             return
         group = store.one("SELECT * FROM edu_groups WHERE code=? AND owner=?", (command.args or "").strip(), user)
         if not group or not await agent.member(group["id"], user, admin=True):
             await answer(message, "Группа не найдена или у вас больше нет прав администратора.")
             return
         if command.command == "edu_semester":
-            store.set_dialog(user, "profile", {"chat": group["id"]})
-            await answer(message, PROFILE_HINT)
+            await begin_profile(user, {"chat": group["id"]})
             return
         period = agent.period(group["id"])
         if not period:
@@ -144,14 +298,8 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
     @router.message(PRIVATE, Command("edu_confirm"))
     async def confirm(message: Message):
         user = message.from_user.id
-        state, data = store.dialog(user)
-        if state != "schedule_confirm" or user not in agent.owners:
-            await answer(message, "Сначала пришлите расписание учебной группы.")
-            return
-        try:
-            await agent.confirm_schedule(user, data)
-        except ValueError as exc:
-            await answer(message, str(exc))
+        async with agent.dialog_locks.setdefault(user, asyncio.Lock()):
+            await finish_schedule(user)
 
     @router.my_chat_member(GROUP, F.new_chat_member.status.in_(ADMINS))
     async def promoted(update: ChatMemberUpdated):
@@ -172,9 +320,15 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
     @router.message(PRIVATE, Command("start"), F.text.regexp(r"^/start(?:@\w+)?\s+edu_[0-9a-f]+$"))
     @router.message(PRIVATE, Command("edu_join"))
     async def register(message: Message, command: CommandObject):
+        user = message.from_user.id
         code = (command.args or "").strip().removeprefix("edu_")
-        store.set_dialog(message.from_user.id, "join_name", {"code": code})
-        await answer(message, "Как тебя зовут? Напиши имя. Затем я проверю код и членство в учебной группе.")
+        if command.command == "start" and not code:
+            state, _ = store.dialog(user)
+            await answer(message, "Учебный агент. Что хотите сделать?", reply_markup=menu_markup(
+                user in agent.owners, state in {"profile_steps", "schedule", "schedule_confirm", "bind"},
+            ))
+        else:
+            await ask_student_name(user, code)
 
     @router.message(PRIVATE, Command("edu_fix"))
     async def fix(message: Message, command: CommandObject):
@@ -249,7 +403,9 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
 
     @router.message(PRIVATE, Command("edu_tasks"))
     async def tasks(message: Message):
-        user = message.from_user.id
+        await show_tasks(message.from_user.id)
+
+    async def show_tasks(user):
         items = []
         for membership in store.all("SELECT chat FROM edu_students WHERE user=?", user):
             chat = membership["chat"]
@@ -263,14 +419,14 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
                 if item and not item["done"]:
                     items.append(item)
         if not items:
-            await answer(message, "Открытых назначенных заданий нет. Если нужно, зарегистрируйтесь через /edu_join.")
+            await agent.tell(user, "Открытых назначенных заданий нет. Если нужно, зарегистрируйтесь через /edu_join.")
             return
         rows = [
             [InlineKeyboardButton(text=text_preview(f"{item['subject']} · #{item['id']} №{item['number']}", 65),
                                   callback_data=f"edu:menu:{item['id']}:{item['number']}")]
             for item in items[:30]
         ]
-        await answer(message, "Открытые задания:", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+        await agent.tell(user, "Открытые задания:", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
 
     @router.message(GROUP, F.from_user, F.text, linked)
     async def claim_or_text(message: Message):
@@ -439,11 +595,8 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
             state, data = store.dialog(user)
             text = (override or message.text or message.caption or "").strip()
             try:
-                if state == "profile" and user in agent.owners:
-                    data["profile"] = profile_from_text(text)
-                    store.set_dialog(user, "schedule", data)
-                    await answer(message, "Расписание на указанный семестр обязательно. "
-                                 "Пришлите текст или фото с дисциплинами, днями, временем и чередованием недель.")
+                if state in {"profile", "profile_steps"} and user in agent.owners:
+                    await advance_profile(user, data, text)
                 elif state in {"schedule", "schedule_confirm"} and user in agent.owners:
                     content = await agent.read_message(message) if override is None else text
                     if not content:
@@ -463,7 +616,8 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
                                 f"{profile['start']} — {profile['end']} · {profile['zone']}\n" + "\n".join(lines))
                     for start in range(0, len(overview), 3800):
                         await answer(message, overview[start:start + 3800])
-                    await answer(message, "Проверьте расписание и нажмите /edu_confirm. Для правок пришлите полную замену.")
+                    await answer(message, "Проверьте расписание и подтвердите. Для правок пришлите полную замену.",
+                                 reply_markup=buttons((("Подтвердить расписание", "edu:home:confirm"),)))
                 elif state == "join_name":
                     if not text or len(text) > 100:
                         raise ValueError("Напиши имя длиной до 100 символов.")
