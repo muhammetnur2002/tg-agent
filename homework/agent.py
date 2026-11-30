@@ -346,12 +346,30 @@ class HomeworkAgent:
             if due > local and 0 <= offset <= 2:
                 tasks.append((task, due, ("Сегодня", "Завтра", "Послезавтра")[offset]))
         if tasks and not self.store.sent(chat, chat, "group", day):
-            lines = ["Учебные дедлайны"]
+            lines = ["Общая сводка по заданиям"]
+            example = None
             for task, due, label in tasks:
                 parts = self.store.all("SELECT number,assignee FROM edu_parts WHERE task=? ORDER BY number", task["id"])
-                free = [str(part["number"]) for part in parts if part["assignee"] is None]
-                suffix = f" · свободны № {', '.join(free)}" if len(parts) > 1 and free else ""
-                lines.append(f"{label} {due:%H:%M} · {task['subject']} · #{task['id']} {task['title']}{suffix}")
+                free = [part["number"] for part in parts if part["assignee"] is None]
+                taken = [part["number"] for part in parts if part["assignee"] is not None]
+                lesson_kind = self.store.intake_state(task["id"])[1].get("lesson_kind")
+                lesson_label = f" ({lesson_kind})" if lesson_kind else ""
+                title = task["title"] or ""
+                title_label = f" — {title}" if title and normalized(title) != normalized(task["subject"]) else ""
+                lines.extend(("", f"Задание #{task['id']} · {task['subject']}{lesson_label}{title_label}",
+                              f"Срок: {label.lower()} в {due:%H:%M}."))
+                if len(parts) == 1:
+                    status = "пока свободен" if free else "уже взяли"
+                    lines.append(f"Пункт {parts[0]['number']} — {status}.")
+                else:
+                    if free:
+                        lines.append("Свободные пункты: " + ", ".join(map(str, free)) + ".")
+                    if taken:
+                        lines.append("Взятые пункты: " + ", ".join(map(str, taken)) + ".")
+                if example is None and free:
+                    example = free[0]
+            if example is not None:
+                lines.extend(("", f"Чтобы взять пункт, ответьте на карточку задания: «Я беру {example}»."))
             await self.tell(chat, text_preview("\n".join(lines), 3800))
             self.store.mark_sent(chat, chat, "group", day)
         for student in self.store.all("SELECT * FROM edu_students WHERE chat=?", chat):

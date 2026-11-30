@@ -329,6 +329,7 @@ class HomeworkFlow(unittest.IsolatedAsyncioTestCase):
         await self.agent.remind_group(group, now)
         await self.agent.remind_group(group, now)
         self.assertEqual(len(self.session.messages(GROUP)), 1)
+        self.assertIn("Взятые пункты: 1, 4.", self.session.messages(GROUP)[0].text)
         self.assertEqual(len(self.session.messages(STUDENT)), 1)
         self.assertNotIn("Сравнить цены", self.session.messages(STUDENT)[0].text)
         self.assertNotIn("Анализ конкурентов", self.session.messages(OTHER)[0].text)
@@ -408,6 +409,24 @@ class HomeworkFlow(unittest.IsolatedAsyncioTestCase):
         await self.send(OWNER, due, GROUP, reply=self.bot_reply(pending["prompt"]))
         self.assertIn("Информационное право (практика)", self.session.messages(GROUP)[-1].text)
         self.assertEqual(self.store.one("SELECT text FROM edu_parts")["text"], condition)
+
+    async def test_group_digest_identifies_a_single_unclaimed_part(self):
+        await self.configure()
+        self.nlp.assignment.return_value = Assignment(
+            is_homework=True, subject="Маркетинг", title="Маркетинг",
+            due_type="explicit", due_at=datetime.now(timezone.utc) + timedelta(days=1),
+            parts=[Part(number=1, text="Сравнить товарные знаки")],
+        )
+        await self.send(OWNER, "/task Сравнить товарные знаки", GROUP)
+        await self.select_discipline()
+        self.session.calls.clear()
+        group = self.store.groups()[0]
+        await self.agent.remind_group(group, datetime.now(timezone.utc))
+        digest = self.session.messages(GROUP)[0].text
+        self.assertIn("Задание #1 · Маркетинг", digest)
+        self.assertEqual(digest.count("Маркетинг"), 1)
+        self.assertIn("Пункт 1 — пока свободен.", digest)
+        self.assertIn("«Я беру 1»", digest)
 
     async def test_unresolved_deadline_stays_in_draft(self):
         await self.configure()
