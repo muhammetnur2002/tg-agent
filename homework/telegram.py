@@ -168,7 +168,23 @@ def menu_markup(owner, can_resume):
     return buttons(*rows)
 
 
+def json_format_declined(text):
+    return bool(re.search(r"\b(?:без|не|вместо)\s+(?:(?:в\s+)?формат[ае]?\s+)?json\b", text, re.I))
+
+
+def json_format_requested(text):
+    return bool(re.search(r"\bjson\b", text, re.I) and not json_format_declined(text))
+
+
+def screenshot_format(text):
+    return bool(re.search(r"\b(?:скрин\w*|снимок экрана)\b", text, re.I))
+
+
 def tools_for(format_name: str) -> str:
+    if screenshot_format(format_name):
+        return ("Для скриншота открой исходную карточку на официальном сайте и захвати видимые поля. "
+                "Если сведения на разных вкладках, сделай несколько снимков. "
+                "Можно использовать встроенный инструмент снимков экрана телефона или компьютера.")
     if re.search(r"презентац|слайд|pptx|powerpoint", format_name, re.I):
         return (
             "Для презентации\n"
@@ -989,7 +1005,7 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
                     store.set_dialog(user, "brief", {"task": task, "part": part, "brief": {}})
                     await agent.tell(user, f"По пункту №{part} ({item['subject']}) уточни тему, что именно "
                                      "нужно сделать, формат и самое важное требование преподавателя. "
-                                     "Ответь на это сообщение или используй /edu_reply.")
+                                     "Можно ответить текстом или прислать скриншот.")
                 else:
                     state, data = store.dialog(user)
                     if (state != "brief_confirm" or data.get("task") != task or data.get("part") != part
@@ -997,9 +1013,14 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
                         await agent.tell(user, "Эти требования устарели. Открой карточку задания снова.")
                         return
                     brief = Brief.model_validate(data["brief"])
+                    if not data.get("json_requested") and re.search(r"\bjson\b", brief.format or "", re.I):
+                        data["brief"]["format"] = None
+                        store.set_dialog(user, "brief", data)
+                        await agent.tell(user, "Уточни формат сдачи. Можно написать «скриншот» или сразу прислать фото.")
+                        return
                     if brief.complete:
                         await agent.tell(user, tools_for(brief.format), disable_web_page_preview=True)
-                        prompt = agent.brief_prompt(item, brief)
+                        prompt = agent.brief_prompt(item, brief, source_text=data.get("source_text", ""))
                         for start in range(0, len(prompt), 3600):
                             await agent.tell(user, prompt[start:start + 3600])
                         await agent.tell(user, "Когда закончишь работу, отметь пункт готовым.",
@@ -1084,12 +1105,43 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
                         store.clear(user)
                         await answer(message, "Пункт больше недоступен. Проверь /edu_tasks.")
                         return
-                    if not text or text.startswith("/"):
-                        raise ValueError("Напиши ответ текстом после /edu_reply.")
+                    image = override is None and (message.photo or (
+                        message.document and (message.document.mime_type or "").startswith("image/")
+                    ))
+                    source_text = ""
+                    if image:
+                        source_text = (await agent.read_message(message))[:4500]
+                    if (not text or text.startswith("/")) and not source_text:
+                        raise ValueError("Пришли ответ текстом или скриншотом.")
                     if state == "tutor":
-                        await tutorial(user, item, data, text[:3500])
+                        reply = f"{text}\nТекст, распознанный на скриншоте: {source_text}" if source_text else text
+                        await tutorial(user, item, data, reply[:5000])
                         return
-                    brief = await agent.nlp.brief(item["text"], data.get("brief", {}), text[:3500])
+                    previous = data.get("brief", {})
+                    json_requested = json_format_requested(text)
+                    use_screenshot = screenshot_format(text) or (image and not text and not previous.get("format"))
+                    if use_screenshot:
+                        previous = {**previous, "format": "скриншот"}
+                        data["json_requested"] = False
+                    elif json_requested:
+                        previous = {**previous, "format": "JSON"}
+                        data["json_requested"] = True
+                    elif json_format_declined(text):
+                        data["json_requested"] = False
+                        previous = {**previous, "format": None}
+                    elif not data.get("json_requested") and re.search(r"\bjson\b", previous.get("format") or "", re.I):
+                        previous = {**previous, "format": None}
+                    if source_text:
+                        data["source_text"] = source_text
+                    brief = await agent.nlp.brief(
+                        item["text"], previous, text[:3500], source_text=source_text,
+                    )
+                    if use_screenshot:
+                        brief = brief.model_copy(update={"format": "скриншот"})
+                    elif json_requested:
+                        brief = brief.model_copy(update={"format": "JSON"})
+                    elif not data.get("json_requested") and re.search(r"\bjson\b", brief.format or "", re.I):
+                        brief = brief.model_copy(update={"format": previous.get("format")})
                     data["brief"] = brief.model_dump(mode="json")
                     if brief.complete:
                         data["revision"] = secrets.token_hex(4)

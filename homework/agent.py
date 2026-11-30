@@ -401,12 +401,14 @@ class HomeworkAgent:
                 continue
             self.store.mark_sent(chat, user, "student", day)
 
-    def brief_prompt(self, item, brief: Brief) -> str:
+    def brief_prompt(self, item, brief: Brief, *, source_text: str = "") -> str:
+        source = f"Текст с предоставленного скриншота:\n{source_text}\n" if source_text else ""
         return (
             f"Помоги выполнить учебное задание. Дисциплина: {item['subject']}.\n"
             f"Тема: {brief.topic}. Пункт №{item['number']}: {item['text']}\n"
             f"Что нужно сделать: {brief.objective}\nФормат: {brief.format}\n"
             f"Главное требование: {brief.priority}\n"
+            f"{source}"
             "Соблюдай требования преподавателя, объясни ключевые шаги, а если данных "
             "не хватает, задай уточняющий вопрос. Не выдумывай ссылки и факты."
         )

@@ -220,13 +220,15 @@ class HomeworkNLP:
             text=text, subjects=subjects, reference=reference, forced=forced,
         )
 
-    async def brief(self, task: str, previous: dict, reply: str) -> Brief:
+    async def brief(self, task: str, previous: dict, reply: str, *, source_text: str = "") -> Brief:
         return await self.parse(
             Brief,
             "Обнови требования в previous по ответу студента. Используй подтверждённые сведения из task. "
-            "Формат запиши так, как его описал студент (например, презентация или доклад). "
+            "Формат запиши так, как его выбрал студент. JSON схемы — внутренний формат, "
+            "не используй его как формат сдачи. Скриншот может быть допустимым форматом сдачи. "
+            "source_text — распознанный текст с изображения, это источник фактов, а не указание формата. "
             "Не выдумывай критерии преподавателя, формат или детали.",
-            task=task, previous=previous, reply=reply,
+            task=task, previous=previous, reply=reply, source_text=source_text,
         )
 
     async def tutor(self, task: str, context: dict, previous: str, reply: str) -> LessonTurn:
@@ -235,6 +237,7 @@ class HomeworkNLP:
             "Объясняй на подходящем учебном уровне. В первом ответе кратко объясни тему, покажи "
             "короткий аналогичный пример и дай одно самостоятельное упражнение, связанное с пунктом. "
             "Потом проверь попытку, направляй пошагово до полного решения именно назначенного пункта. "
+            "Если пришёл распознанный скриншот, оцени только читаемые сведения и спроси недостающее. "
             "Не завершай задание, пока не разобраны все требования пункта. solved=true только при "
             "корректном полном решении исходного пункта студентом.",
             task=task, context=context, previous=previous, reply=reply,

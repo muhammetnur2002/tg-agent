@@ -397,6 +397,38 @@ class HomeworkFlow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(first["profile"])["semester"], 5)
         self.assertTrue(self.store.one("SELECT 1 FROM edu_students WHERE chat=? AND user=?", GROUP, STUDENT))
 
+    async def test_screenshot_is_accepted_and_model_does_not_choose_json(self):
+        code = await self.configure()
+        await self.register(code, STUDENT)
+        self.nlp.assignment.return_value = Assignment(
+            is_homework=True, subject="Маркетинг",
+            due_type="explicit", due_at=datetime.now(timezone.utc) + timedelta(days=1),
+            parts=[Part(number=1, text="Проверить карточку товарного знака в реестре ФИПС")],
+        )
+        await self.send(OWNER, "/task Проверить карточку товарного знака", GROUP)
+        await self.select_discipline()
+        self.nlp.brief.return_value = Brief(
+            topic="РОСКОШЬ", objective="Собрать сведения из карточки",
+            format="JSON", priority="Проверяемая карточка ФИПС",
+        )
+        await self.choose(STUDENT, "edu:brief:1:1")
+        await self.send(STUDENT, "Карточка РОСКОШЬ из ФИПС")
+        self.assertIn("Осталось уточнить: формат сдачи", self.session.messages(STUDENT)[-1].text)
+        self.agent.read_message = AsyncMock(return_value="РОСКОШЬ. Правообладатель указан в карточке.")
+        await self.send(STUDENT, "", photo=True)
+        self.assertIn("РОСКОШЬ", self.nlp.brief.await_args.kwargs["source_text"])
+        state, data = self.store.dialog(STUDENT)
+        self.assertEqual(state, "brief_confirm")
+        self.assertEqual(data["brief"]["format"], "скриншот")
+        callback = self.session.messages(STUDENT)[-1].reply_markup.inline_keyboard[0][0].callback_data
+        await self.choose(STUDENT, callback)
+        self.assertTrue(any("Текст с предоставленного скриншота" in x.text
+                            for x in self.session.messages(STUDENT)))
+        await self.choose(STUDENT, "edu:tutor:1:1")
+        await self.send(STUDENT, "", photo=True)
+        self.assertIn("Текст, распознанный на скриншоте", self.nlp.tutor.await_args.args[-1])
+        self.assertIn("РОСКОШЬ", self.nlp.tutor.await_args.args[-1])
+
     async def test_task_asks_for_unique_discipline_types_and_preserves_condition(self):
         self.nlp.schedule.return_value = StudySchedule(lessons=[
             Lesson(subject="Информационное право", weekday=2, at="09:00", kind="ЛЕКЦ"),
