@@ -30,6 +30,7 @@ class Lesson(BaseModel):
     ends_at: time | None = None
     room: Short | None = None
     teacher: Short | None = None
+    kind: Short | None = None
 
     @model_validator(mode="after")
     def local_time(self):

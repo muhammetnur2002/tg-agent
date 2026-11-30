@@ -22,6 +22,7 @@ from aiogram.types import (
 from core.llm import LLMError
 from homework.agent import ADMINS, ASSIGNMENT_HINT, HomeworkAgent, profile_from_text, text_preview
 from homework.nlp import Brief, NLPResponseError, claim_number, week_parity
+from homework.schedule_knitu import is_knitu, is_knitu_group_url, load_schedule as load_knitu_schedule
 from homework.schedule_web import date_in_text, fetch_timetable, group_in_text, search_timetable, timetable_excerpt
 
 PRIVATE = F.chat.type == ChatType.PRIVATE
@@ -85,7 +86,7 @@ def schedule_preview(schedule, profile, tomorrow):
 
     def line(lesson):
         when = f"{lesson.at:%H:%M}" + (f"–{lesson.ends_at:%H:%M}" if lesson.ends_at else "")
-        details = " · ".join(filter(None, (lesson.room, lesson.teacher)))
+        details = " · ".join(filter(None, (lesson.kind, lesson.room, lesson.teacher)))
         return f"{days[lesson.weekday - 1]} {when} — {lesson.subject}" + (f" · {details}" if details else "")
 
     tomorrow_label = f"Завтра, {tomorrow:%d.%m.%Y}" + (f" · {labels[parity].lower()}" if alternating else "")
@@ -316,14 +317,15 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
         except ValueError as exc:
             await agent.tell(user, str(exc))
 
-    async def preview_timetable(user, data, text, source=None, dates_match=False):
+    async def preview_timetable(user, data, text=None, source=None, dates_match=False, *, schedule=None):
         profile = data["profile"]
         data.pop("schedule", None)
         store.set_dialog(user, "schedule", data)
         try:
-            schedule = await agent.nlp.schedule(
-                text, group=profile["name"], semester=f"{profile['start']} — {profile['end']}"
-            )
+            if schedule is None:
+                schedule = await agent.nlp.schedule(
+                    text, group=profile["name"], semester=f"{profile['start']} — {profile['end']}"
+                )
         except NLPResponseError:
             await agent.tell(user, "Не удалось надёжно прочитать расписание. Группа и текущий шаг "
                              "сохранены. Пришлите более чёткий скриншот или напишите занятия текстом, "
@@ -367,16 +369,29 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
 
     async def lookup_timetable(user, data):
         await agent.tell(user, "Ищу расписание по вузу, коду группы и датам семестра…")
+        if is_knitu(data["profile"]):
+            try:
+                link, schedule = await asyncio.wait_for(load_knitu_schedule(data["profile"]), timeout=32)
+                await preview_timetable(user, data, source=link, schedule=schedule)
+                return
+            except (httpx.HTTPError, OSError, TimeoutError, ValueError):
+                pass
         try:
-            result = await asyncio.wait_for(search_timetable(data["profile"]), timeout=40)
+            result = await asyncio.wait_for(search_timetable(data["profile"]), timeout=30)
             if result:
-                await preview_timetable(user, data, result[1], source=result[0], dates_match=result[2])
+                if is_knitu_group_url(result[0]):
+                    link, schedule = await asyncio.wait_for(
+                        load_knitu_schedule(data["profile"], source=result[0]), timeout=25
+                    )
+                    await preview_timetable(user, data, source=link, schedule=schedule)
+                else:
+                    await preview_timetable(user, data, result[1], source=result[0], dates_match=result[2])
                 return
         except (httpx.HTTPError, OSError, LLMError, TimeoutError, ValueError):
             pass
         profile = data["profile"]
         await agent.tell(user, f"Не нашёл открытое расписание для группы {profile['name']} ({profile['university']}). "
-                         "Код из Telegram я сохранил. Пришлите ссылку прямо на таблицу, PDF или скриншот "
+                         "Код группы в вузе сохранён. Пришлите ссылку прямо на таблицу, PDF или скриншот "
                          "из личного кабинета. Если код группы в вузе другой, исправьте его кнопкой.",
                          reply_markup=schedule_keyboard())
 
@@ -819,6 +834,15 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
                     if not content:
                         raise ValueError("Пришлите расписание текстом или как фото.")
                     if re.fullmatch(r"https://[^\s]+", content):
+                        if is_knitu_group_url(content):
+                            try:
+                                link, schedule = await asyncio.wait_for(
+                                    load_knitu_schedule(data["profile"], source=content), timeout=28
+                                )
+                            except (httpx.HTTPError, OSError, TimeoutError):
+                                raise ValueError("Сайт КНИТУ не ответил вовремя. Повторите ссылку или пришлите скриншот.") from None
+                            await preview_timetable(user, data, source=link, schedule=schedule)
+                            return
                         try:
                             link, page = await asyncio.wait_for(fetch_timetable(content), timeout=25)
                         except (httpx.HTTPError, OSError, TimeoutError):

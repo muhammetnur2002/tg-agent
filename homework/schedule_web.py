@@ -214,8 +214,9 @@ async def fetch_timetable(url: str) -> tuple[str, str]:
                         raise ValueError("Страница расписания слишком большая.")
                 if is_pdf:
                     return url, await extract_pdf(bytes(data))
+                html = data.decode(response.encoding or "utf-8", errors="replace")
                 page = TimetablePage()
-                page.feed(data.decode(response.encoding or "utf-8", errors="replace"))
+                page.feed(html)
                 return url, page.text()[:MAX_TEXT]
     raise ValueError("Сайт расписания возвращает слишком много перенаправлений.")
 
@@ -224,7 +225,7 @@ async def search_timetable(profile: dict):
     university = profile["university"]
     sites = next((hosts for alias, hosts in OFFICIAL_DOMAINS.items()
                   if re.search(r"(?<!\w)" + alias + r"(?!\w)", university.casefold())), ())
-    query = f'{university} расписание занятий "{profile["name"]}" {profile["start"][:4]}'
+    query = f'{university} расписание {profile.get("program", "")} {profile["name"]} {profile.get("course", "")} курс'
     if sites:
         query += " site:" + sites[0]
     async def links(provider):

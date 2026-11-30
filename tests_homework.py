@@ -18,6 +18,7 @@ from aiogram.types import ChatMemberAdministrator, ChatMemberLeft, ChatMemberMem
 from homework.agent import HomeworkAgent, deadline_for, profile_from_text
 from homework.nlp import Assignment, Brief, HomeworkNLP, Lesson, LessonTurn, NLPResponseError, Part, StudySchedule, claim_number, next_lesson
 from homework.store import HomeworkStore
+from homework.schedule_knitu import faculty_items, group_identifier, parse_week
 from homework.schedule_web import date_in_text, group_in_text, public_hostname, timetable_excerpt
 from homework.telegram import build_router, schedule_preview, tools_for
 
@@ -213,7 +214,8 @@ class HomeworkFlow(unittest.IsolatedAsyncioTestCase):
         await self.send(OWNER, "/edu_setup")
         await self.send(OWNER, f"КНИТУ | Химия | 999 | 3 | 5 | {start} | {end} | UTC | 08:00 | уточнять")
         await self.send(OWNER, "https://t.me/groupgentbiai")
-        with patch("homework.telegram.search_timetable", new_callable=AsyncMock) as search:
+        with (patch("homework.telegram.search_timetable", new_callable=AsyncMock) as search,
+              patch("homework.telegram.load_knitu_schedule", side_effect=ValueError("No direct result"))):
             search.return_value = None
             await self.choose(OWNER, "edu:home:find")
             self.assertIn("не нашёл", self.session.messages(OWNER)[-1].text.lower())
@@ -247,6 +249,25 @@ class HomeworkFlow(unittest.IsolatedAsyncioTestCase):
         await self.send(OWNER, "", photo=True)
         self.assertIn("не покрывают указанный семестр", self.session.messages(OWNER)[-1].text)
         self.assertEqual(self.store.dialog(OWNER)[0], "schedule")
+
+    async def test_knitu_group_link_uses_dated_official_schedule(self):
+        today = datetime.now(timezone.utc).date()
+        start, end = today - timedelta(days=6), today + timedelta(days=50)
+        await self.send(OWNER, "/edu_setup")
+        await self.send(OWNER, f"КНИТУ | ИУИ | 341-3124 | 3 | 5 | {start} | {end} | UTC | 08:00 | уточнять")
+        await self.send(OWNER, "https://t.me/groupgentbiai")
+        url = "https://www.kstu.ru/www_Ggrid.jsp?x=www_GFgrid&d=2026-11-30&f=243&g=47297"
+        supplied = StudySchedule(
+            lessons=[Lesson(subject="Химия", weekday=(today+timedelta(days=1)).isoweekday(),
+                            at="09:00", weeks="even")],
+            valid_from=start, valid_until=end, week_reference=today, reference_parity="even",
+        )
+        with patch("homework.telegram.load_knitu_schedule", return_value=(url, supplied)) as loader:
+            await self.send(OWNER, url)
+        self.assertEqual(loader.call_args.kwargs["source"], url)
+        self.nlp.schedule.assert_not_awaited()
+        self.assertEqual(self.store.dialog(OWNER)[0], "schedule_confirm")
+        self.assertIn("КНИТУ", self.session.messages(OWNER)[-2].text)
 
     async def test_bad_schedule_result_has_a_friendly_retry_and_keeps_group(self):
         today = datetime.now(timezone.utc).date()
@@ -401,6 +422,25 @@ class ScheduleTests(unittest.TestCase):
                     "https://pro.example:8888/", "https://user@kpfu.ru/"):
             with self.assertRaises(ValueError):
                 public_hostname(url)
+
+    def test_knitu_parses_official_dated_cells_and_group_identifier(self):
+        index = """<div onclick="document.form3.f.value='243'; document.form3.submit();"><b>ИУИ</b> Институт</div>
+        <div onclick="form2.action='www_Ggrid.jsp'; document.form2.g.value='47297'; document.form2.submit();">341-3124</div>"""
+        self.assertEqual(faculty_items(index), [("243", "ИУИ Институт")])
+        self.assertEqual(group_identifier(index, "341-3124"), "47297")
+        self.assertIsNone(group_identifier(index, "341-312"))
+        document = """<title>Расписание группы 341-3124 ИУИ</title>
+        чётная неделя. <a>01.09.2026</a> - 24.01.2027
+        <table class="brstu-table"><tr><td>Время</td><td>30.11.2026 ПОНЕДЕЛЬНИК</td><td>01.12.2026 ВТОРНИК</td></tr>
+        <tr><td>1 пара<br>08:00-09:30</td><td><b></b><br/><br></td>
+        <td><b>В-101</b><br>Химия (ЛЕКЦ)<br>1 сен - 30 дек<br><a>Преподаватель</a></td></tr></table>"""
+        week = parse_week(document, "341-3124", date(2026, 12, 1))
+        self.assertEqual(week.parity, "even")
+        self.assertEqual((week.lessons[0].weekday, week.lessons[0].room, week.lessons[0].kind), (2, "В-101", "ЛЕКЦ"))
+        with self.assertRaises(ValueError):
+            parse_week(document, "341-3124", date(2026, 12, 8))
+        with self.assertRaises(ValueError):
+            parse_week(document, "341-312", date(2026, 12, 1))
 
     def test_public_excerpt_finds_group_late_in_source(self):
         text = "С 01.09.2026 по 31.12.2026\n" + "другая строка " * 2500 + " Группа 341-3124: Химия, 09:00 "
