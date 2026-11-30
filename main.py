@@ -30,6 +30,7 @@ from core.pipeline import Pipeline
 from homework.agent import HomeworkAgent
 from homework.commands import register_commands
 from homework.nlp import HomeworkNLP
+from homework.planner import PersonalPlanner, build_router as build_planner_router
 from homework.store import HomeworkStore
 from homework.telegram import build_router as build_homework_router
 
@@ -189,10 +190,16 @@ async def main() -> None:
                 HomeworkNLP(homework_llm, homework_model, lambda: homework_store.reserve_model_request(daily_limit)),
                 owners, os.getenv("HOMEWORK_OCR_LANGUAGES", "rus+eng"),
             )
+            planner = PersonalPlanner(homework, cfg.tz)
+            dp.include_router(build_planner_router(planner))
             dp.include_router(build_homework_router(homework, cfg.admin_id if editorial_enabled else 0))
             log.info("Провайдер учебного агента: %s", homework_provider)
             scheduler.add_job(
                 homework.remind, IntervalTrigger(minutes=2), id="homework_remind",
+                coalesce=True, max_instances=1, next_run_time=datetime.now(cfg.tz),
+            )
+            scheduler.add_job(
+                planner.remind, IntervalTrigger(minutes=1), id="personal_remind",
                 coalesce=True, max_instances=1, next_run_time=datetime.now(cfg.tz),
             )
         if editorial_enabled:

@@ -161,6 +161,7 @@ def profile_input(step, text, answers):
 def menu_markup(owner, can_resume, has_groups=False):
     rows = [
         (("Вступить в группу", "edu:home:join"), ("Мои задания", "edu:home:tasks")),
+        (("Личный план", "plan:open"),),
         (("Пользовательское соглашение", "edu:home:terms"), ("Конфиденциальность", "edu:home:privacy")),
     ]
     if owner or has_groups:

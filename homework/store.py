@@ -84,6 +84,18 @@ CREATE TABLE IF NOT EXISTS edu_sent (
     PRIMARY KEY (chat,recipient,kind,day)
 );
 CREATE TABLE IF NOT EXISTS edu_model_usage (requested_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS personal_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    starts TEXT NOT NULL,
+    ends TEXT NOT NULL,
+    zone TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('pending', 'active')),
+    reminded INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(user, starts, ends, title)
+);
+CREATE INDEX IF NOT EXISTS ix_personal_reminders ON personal_events(status,reminded,starts);
 CREATE INDEX IF NOT EXISTS ix_edu_model_usage ON edu_model_usage(requested_at);
 CREATE INDEX IF NOT EXISTS ix_edu_task_period ON edu_tasks(period, status);
 """

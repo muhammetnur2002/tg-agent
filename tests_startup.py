@@ -76,9 +76,14 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(all(cmd.description for menu in menus.values() for cmd in menu))
                     self.assertIn("edu_groups", [cmd.command for cmd in menus["chat"]])
                     self.assertNotIn("edu_groups", [cmd.command for cmd in menus["all_private_chats"]])
-                    dispatcher.include_router.assert_called_once()
-                    self.assertEqual(dispatcher.include_router.call_args.args[0].name, "homework")
-                    self.assertEqual(scheduler.add_job.call_args.kwargs["id"], "homework_remind")
+                    self.assertEqual(
+                        [call.args[0].name for call in dispatcher.include_router.call_args_list],
+                        ["personal_planner", "homework"],
+                    )
+                    self.assertEqual(
+                        [call.kwargs["id"] for call in scheduler.add_job.call_args_list],
+                        ["homework_remind", "personal_remind"],
+                    )
                     scheduler.start.assert_called_once()
                     if provider == "yandex":
                         llm.assert_called_once_with("yandex", config.yandex_key)

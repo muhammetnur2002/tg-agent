@@ -17,6 +17,7 @@ from aiogram.types import ChatMemberAdministrator, ChatMemberLeft, ChatMemberMem
 
 from homework.agent import HomeworkAgent, deadline_for, discipline_options, profile_from_text
 from homework.nlp import Assignment, Brief, HomeworkNLP, Lesson, LessonTurn, NLPResponseError, Part, StudySchedule, claim_number, next_lesson
+from homework.planner import PersonalPlanner, build_router as build_planner_router
 from homework.store import HomeworkStore
 from homework.privacy import AGREEMENT_VERSION
 from homework.schedule_knitu import faculty_items, group_identifier, parse_week
@@ -173,6 +174,59 @@ class HomeworkFlow(unittest.IsolatedAsyncioTestCase):
         await self.send(player, f"/start edu_{code}")
         await self.send(player, f"Студент {player}")
         await self.send(player, str(player))
+
+    async def test_personal_plan_checks_parity_and_keeps_events_private(self):
+        zone = ZoneInfo("Europe/Moscow")
+        tomorrow = datetime.now(zone).date() + timedelta(days=1)
+        profile = profile_from_text(
+            f"Вуз | Маркетинг | М-31 | 3 | 5 | {tomorrow - timedelta(days=1)} | "
+            f"{tomorrow + timedelta(days=30)} | {zone.key} | 09:00 | к паре"
+        )
+        profile.update(week_reference=tomorrow.isoformat(), reference_parity="even")
+        self.store.put_period(GROUP, OWNER, profile, [
+            {"subject": "Практика", "weekday": tomorrow.isoweekday(), "at": "14:00",
+             "ends_at": "15:30", "weeks": "even"},
+            {"subject": "Другая неделя", "weekday": tomorrow.isoweekday(), "at": "15:00",
+             "ends_at": "16:00", "weeks": "odd"},
+        ])
+        self.store.write("INSERT INTO edu_students(chat,user,name) VALUES(?,?,?)", GROUP, STUDENT, "Студент")
+        planner = PersonalPlanner(self.agent, zone)
+        self.dispatcher = Dispatcher()
+        self.dispatcher.include_router(build_planner_router(planner))
+        self.dispatcher.include_router(build_router(self.agent, OWNER))
+
+        await self.send(STUDENT, "/start")
+        self.assertIn("Личный план", str(self.session.messages(STUDENT)[-1].reply_markup))
+        await self.choose(STUDENT, "plan:add")
+        prompt = self.session.messages(STUDENT)[-1].text
+        await self.send(STUDENT, "завтра с 14:30 до 15:00 тренировка", reply={
+            "message_id": 1000, "date": datetime.now(timezone.utc), "chat": {"id": STUDENT, "type": "private"},
+            "from": account(BOT_ID), "text": prompt,
+        })
+        warning = self.session.messages(STUDENT)[-1].text
+        self.assertIn("Практика", warning)
+        self.assertNotIn("Другая неделя", warning)
+        event = self.store.one("SELECT * FROM personal_events")
+        self.assertEqual(event["status"], "pending")
+        await self.choose(OWNER, f"plan:keep:{event['id']}")
+        await self.send(OWNER, f"/plan_remove {event['id']}")
+        self.assertEqual(self.store.one("SELECT status FROM personal_events")["status"], "pending")
+        await self.choose(STUDENT, f"plan:keep:{event['id']}")
+        await self.send(STUDENT, "/plan завтра")
+        self.assertIn("тренировка", self.session.messages(STUDENT)[-1].text)
+        await self.send(OWNER, "/plan завтра")
+        self.assertNotIn("тренировка", self.session.messages(OWNER)[-1].text)
+        await self.send(STUDENT, "/plan_add завтра 15:30–16:00 прогулка")
+        self.assertIn("добавлено", self.session.messages(STUDENT)[-1].text)
+        now = datetime.fromisoformat(event["starts"]) - timedelta(minutes=9)
+        await planner.remind(now)
+        self.assertIn("В это время есть пара", self.session.messages(STUDENT)[-1].text)
+        count = len(self.session.messages(STUDENT))
+        await planner.remind(now)
+        self.assertEqual(len(self.session.messages(STUDENT)), count)
+        self.assertFalse(self.session.messages(GROUP))
+        await self.send(STUDENT, f"/plan_remove {event['id']}")
+        self.assertIsNone(self.store.one("SELECT 1 FROM personal_events WHERE id=?", event["id"]))
 
     async def test_groups_dashboard_only_discloses_groups_to_their_owner(self):
         await self.configure()
