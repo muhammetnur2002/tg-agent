@@ -16,7 +16,7 @@ from aiogram.methods import AnswerCallbackQuery, GetChat, GetChatMember, GetMe, 
 from aiogram.types import ChatMemberAdministrator, ChatMemberLeft, ChatMemberMember, InlineKeyboardMarkup, Message, Update, User
 
 from homework.agent import HomeworkAgent, deadline_for, profile_from_text
-from homework.nlp import Assignment, Brief, HomeworkNLP, Lesson, LessonTurn, Part, StudySchedule, claim_number, next_lesson
+from homework.nlp import Assignment, Brief, HomeworkNLP, Lesson, LessonTurn, NLPResponseError, Part, StudySchedule, claim_number, next_lesson
 from homework.store import HomeworkStore
 from homework.schedule_web import date_in_text, group_in_text, public_hostname, timetable_excerpt
 from homework.telegram import build_router, schedule_preview, tools_for
@@ -248,6 +248,27 @@ class HomeworkFlow(unittest.IsolatedAsyncioTestCase):
         self.assertIn("не покрывают указанный семестр", self.session.messages(OWNER)[-1].text)
         self.assertEqual(self.store.dialog(OWNER)[0], "schedule")
 
+    async def test_bad_schedule_result_has_a_friendly_retry_and_keeps_group(self):
+        today = datetime.now(timezone.utc).date()
+        await self.send(OWNER, "/edu_setup")
+        await self.send(OWNER, f"КНИТУ | Химия | 341-3124 | 3 | 5 | {today} | "
+                              f"{today+timedelta(days=30)} | UTC | 08:00 | уточнять")
+        await self.send(OWNER, "https://t.me/groupgentbiai")
+        await self.send(OWNER, "Четверг 10:00 Маркетинг")
+        self.assertEqual(self.store.dialog(OWNER)[0], "schedule_confirm")
+        self.nlp.schedule.side_effect = NLPResponseError("internal detail: errors.pydantic.dev/missing")
+        await self.send(OWNER, "Вторник 09:00 Химия")
+        response = self.session.messages(OWNER)[-1].text
+        self.assertIn("Не удалось надёжно прочитать расписание", response)
+        self.assertNotIn("pydantic", response)
+        state, data = self.store.dialog(OWNER)
+        self.assertEqual(state, "schedule")
+        self.assertEqual(data["target_chat"], GROUP)
+        self.assertEqual(data["profile"]["name"], "341-3124")
+        self.assertNotIn("schedule", data)
+        await self.choose(OWNER, "edu:home:confirm")
+        self.assertFalse(self.store.groups())
+
     async def test_group_onboarding_photo_claims_reminders_and_both_modes(self):
         code = await self.configure()
         self.assertIn(f"start=edu_{code}", self.session.messages(GROUP)[-1].text)
@@ -330,6 +351,28 @@ class HomeworkFlow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.one("SELECT status FROM edu_tasks")["status"], "draft")
         self.assertIn("Когда сдавать?", self.session.messages(GROUP)[-1].text)
         self.assertFalse(self.store.all("SELECT * FROM edu_parts"))
+
+
+class HomeworkNLPTests(unittest.IsolatedAsyncioTestCase):
+    async def test_missing_lesson_field_is_retried_with_schema_feedback(self):
+        client = SimpleNamespace(complete=AsyncMock(side_effect=[
+            '{"lessons":[{"weekday":2,"at":"09:00"}]}',
+            '{"lessons":[{"subject":"Химия","weekday":2,"at":"09:00"}]}',
+        ]))
+        calls = []
+        parser = HomeworkNLP(client, "test-model", lambda: calls.append(True) or True)
+        with self.assertLogs("homework.nlp", level="WARNING"):
+            result = await parser.schedule("Вторник, 09:00 — Химия")
+        self.assertEqual(result.lessons[0].subject, "Химия")
+        self.assertEqual(len(calls), 2)
+        self.assertIn("lessons.0.subject (missing)", client.complete.call_args.args[1])
+
+    async def test_unreadable_schedule_can_return_questions(self):
+        client = SimpleNamespace(complete=AsyncMock(return_value='{"questions":["Какой день недели?"]}'))
+        parser = HomeworkNLP(client, "test-model", lambda: True)
+        result = await parser.schedule("09:00 — Химия")
+        self.assertEqual(result.questions, ["Какой день недели?"])
+        client.complete.assert_awaited_once()
 
 
 class ScheduleTests(unittest.TestCase):

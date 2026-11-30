@@ -21,7 +21,7 @@ from aiogram.types import (
 
 from core.llm import LLMError
 from homework.agent import ADMINS, ASSIGNMENT_HINT, HomeworkAgent, profile_from_text, text_preview
-from homework.nlp import Brief, claim_number, week_parity
+from homework.nlp import Brief, NLPResponseError, claim_number, week_parity
 from homework.schedule_web import date_in_text, fetch_timetable, group_in_text, search_timetable, timetable_excerpt
 
 PRIVATE = F.chat.type == ChatType.PRIVATE
@@ -318,9 +318,18 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
 
     async def preview_timetable(user, data, text, source=None, dates_match=False):
         profile = data["profile"]
-        schedule = await agent.nlp.schedule(
-            text, group=profile["name"], semester=f"{profile['start']} — {profile['end']}"
-        )
+        data.pop("schedule", None)
+        store.set_dialog(user, "schedule", data)
+        try:
+            schedule = await agent.nlp.schedule(
+                text, group=profile["name"], semester=f"{profile['start']} — {profile['end']}"
+            )
+        except NLPResponseError:
+            await agent.tell(user, "Не удалось надёжно прочитать расписание. Группа и текущий шаг "
+                             "сохранены. Пришлите более чёткий скриншот или напишите занятия текстом, "
+                             "например: «Вторник 09:00 — Химия, ауд. 101».",
+                             reply_markup=schedule_keyboard())
+            return
         if schedule.questions:
             await agent.tell(user, "Уточните и пришлите полное расписание ещё раз:\n" + "\n".join(schedule.questions))
             return
