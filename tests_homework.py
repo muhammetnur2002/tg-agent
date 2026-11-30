@@ -32,7 +32,7 @@ GROUP = -10001
 
 def account(user):
     return User(id=user, first_name=f"User{user}", is_bot=user == BOT_ID,
-                username="edu_test_bot" if user == BOT_ID else None)
+                username="edu_test_bot" if user == BOT_ID else ("test_student" if user == STUDENT else None))
 
 
 class TelegramSession(BaseSession):
@@ -169,6 +169,27 @@ class HomeworkFlow(unittest.IsolatedAsyncioTestCase):
     async def register(self, code, player):
         await self.send(player, f"/start edu_{code}")
         await self.send(player, f"Студент {player}")
+        await self.send(player, str(player))
+
+    async def test_student_name_and_telegram_identity_are_separate(self):
+        code = await self.configure()
+        await self.send(STUDENT, f"/start edu_{code}")
+        await self.send(STUDENT, "Коля")
+        self.assertIn("Telegram-профиль", self.session.messages(STUDENT)[-1].text)
+        await self.send(STUDENT, str(OTHER))
+        await self.send(STUDENT, "https://t.me/other_student")
+        self.assertIn("не совпадает", self.session.messages(STUDENT)[-1].text)
+        self.assertFalse(self.store.one("SELECT 1 FROM edu_students WHERE user=?", STUDENT))
+        await self.send(STUDENT, "https://t.me/Test_Student")
+        row = self.store.one("SELECT * FROM edu_students WHERE chat=? AND user=?", GROUP, STUDENT)
+        self.assertEqual(row["name"], "Коля")
+
+        await self.choose(OTHER, "edu:home:join")
+        await self.send(OTHER, "Дима")
+        await self.choose(OTHER, "edu:home:identity")
+        self.assertIn("Теперь введи код учебной группы", self.session.messages(OTHER)[-1].text)
+        await self.send(OTHER, code)
+        self.assertEqual(self.store.one("SELECT * FROM edu_students WHERE user=?", OTHER)["name"], "Дима")
 
     async def test_owner_menu_and_guided_setup_buttons(self):
         await self.send(OUTSIDER, "/start")

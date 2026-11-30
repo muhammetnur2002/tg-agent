@@ -28,11 +28,19 @@ from homework.schedule_web import date_in_text, fetch_timetable, group_in_text, 
 PRIVATE = F.chat.type == ChatType.PRIVATE
 GROUP = F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP})
 STUDY_STATES = {"tutor", "brief", "brief_confirm"}
-DIALOG_STATES = STUDY_STATES | {"profile", "profile_steps", "group_target", "schedule", "schedule_confirm", "group_code", "join_name", "join_code"}
+DIALOG_STATES = STUDY_STATES | {"profile", "profile_steps", "group_target", "schedule", "schedule_confirm", "group_code", "join_name", "join_identity", "join_code"}
 FORMAT_NAMES = {
     "topic": "тема", "objective": "что именно сделать", "format": "формат сдачи",
     "priority": "главное требование",
 }
+
+
+def profile_matches(user, value):
+    identifier = re.fullmatch(r"(?:tg://user\?id=)?([0-9]{1,16})", value, re.I)
+    if identifier:
+        return int(identifier[1]) == user.id
+    username = re.fullmatch(r"(?:@|(?:https?://)?t\.me/)([A-Za-z0-9_]{3,32})/?", value, re.I)
+    return bool(username and user.username and username[1].casefold() == user.username.casefold())
 
 
 PROFILE_STEPS = (
@@ -397,16 +405,34 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
 
     async def ask_student_name(user, code=""):
         store.set_dialog(user, "join_name", {"code": code})
-        await agent.tell(user, "Как тебя зовут? Напиши имя. Затем я проверю код и членство в учебной группе.")
+        await agent.tell(user, "Как к тебе обращаться? Напиши имя для общения с ботом.")
 
-    @router.callback_query(F.data.regexp(r"^edu:(?:home:(?:setup|resume|join|tasks|confirm|find|groupcode|photo)|profile:[789]:[01])$"))
+    async def ask_student_identity(user, data):
+        store.set_dialog(user, "join_identity", data)
+        await agent.tell(
+            user,
+            "Теперь подтверди Telegram-профиль, с которого ты состоишь в учебной группе. "
+            "Отправь свой @ник, ссылку t.me/имя или числовой Telegram ID. "
+            "Можно взять профиль прямо из этого чата кнопкой.",
+            reply_markup=buttons((("Использовать мой Telegram-профиль", "edu:home:identity"),)),
+        )
+
+    async def confirm_student_identity(user, data):
+        data["identity_verified"] = True
+        store.set_dialog(user, "join_code", data)
+        if data.get("code"):
+            await join(user, data["name"], data["code"])
+        else:
+            await agent.tell(user, "Профиль подтверждён. Теперь введи код учебной группы из её инструкции.")
+
+    @router.callback_query(F.data.regexp(r"^edu:(?:home:(?:setup|resume|join|identity|tasks|confirm|find|groupcode|photo)|profile:[789]:[01])$"))
     async def menu_click(call: CallbackQuery):
         if not call.message or call.message.chat.type != ChatType.PRIVATE:
             await call.answer("Откройте личный чат с ботом.", show_alert=True)
             return
         user = call.from_user.id
         _, category, action, *index = call.data.split(":")
-        if action not in {"join", "tasks"} and user not in agent.owners:
+        if action not in {"join", "identity", "tasks"} and user not in agent.owners:
             await call.answer("Настройка доступна владельцу.", show_alert=True)
             return
         await call.answer()
@@ -460,6 +486,11 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
                                          "пришлите их одним изображением или добавьте обе таблицы текстом.")
             elif action == "join":
                 await ask_student_name(user)
+            elif action == "identity":
+                if state == "join_identity":
+                    await confirm_student_identity(user, data)
+                else:
+                    await agent.tell(user, "Открой текущий шаг регистрации через /edu_join.")
             else:
                 await show_tasks(user)
 
@@ -1032,13 +1063,21 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
                 elif state == "join_name":
                     if not text or len(text) > 100:
                         raise ValueError("Напиши имя длиной до 100 символов.")
-                    store.set_dialog(user, "join_code", {"name": text})
-                    if data.get("code"):
-                        await join(user, text, data["code"])
+                    await ask_student_identity(user, {"name": text, "code": data.get("code", "")})
+                elif state == "join_identity":
+                    if profile_matches(message.from_user, text):
+                        await confirm_student_identity(user, data)
                     else:
-                        await answer(message, "Теперь введи код учебной группы из инструкции.")
+                        await answer(message, "Этот ник, ссылка или ID не совпадает с аккаунтом, "
+                                     "из которого ты пишешь. Проверь данные или используй кнопку.",
+                                     reply_markup=buttons((("Использовать мой Telegram-профиль", "edu:home:identity"),)))
                 elif state == "join_code":
-                    await join(user, data["name"], text)
+                    if data.get("identity_verified"):
+                        await join(user, data["name"], text)
+                    else:
+                        # Resume registrations that were already at the code step before the update.
+                        data["code"] = text
+                        await ask_student_identity(user, data)
                 elif state in STUDY_STATES:
                     item = await item_for(data["task"], data["part"], user)
                     if not item:
