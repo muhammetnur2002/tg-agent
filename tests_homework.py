@@ -18,6 +18,7 @@ from aiogram.types import ChatMemberAdministrator, ChatMemberLeft, ChatMemberMem
 from homework.agent import HomeworkAgent, deadline_for, discipline_options, profile_from_text
 from homework.nlp import Assignment, Brief, HomeworkNLP, Lesson, LessonTurn, NLPResponseError, Part, StudySchedule, claim_number, next_lesson
 from homework.store import HomeworkStore
+from homework.privacy import AGREEMENT_VERSION
 from homework.schedule_knitu import faculty_items, group_identifier, parse_week
 from homework.schedule_web import date_in_text, group_in_text, public_hostname, timetable_excerpt
 from homework.telegram import build_router, schedule_preview, tools_for
@@ -86,6 +87,8 @@ class HomeworkFlow(unittest.IsolatedAsyncioTestCase):
         self.path = Path(self.directory.name) / "test.db"
         self.store = HomeworkStore(self.path)
         self.addCleanup(self.store.close)
+        for user in (OWNER, STUDENT, OTHER, OUTSIDER):
+            self.store.record_agreement(user, AGREEMENT_VERSION)
         self.session = TelegramSession()
         self.bot = Bot(f"{BOT_ID}:test-token", session=self.session)
         self.nlp = AsyncMock(spec=HomeworkNLP)
@@ -170,6 +173,61 @@ class HomeworkFlow(unittest.IsolatedAsyncioTestCase):
         await self.send(player, f"/start edu_{code}")
         await self.send(player, f"Студент {player}")
         await self.send(player, str(player))
+
+    async def test_groups_dashboard_only_discloses_groups_to_their_owner(self):
+        await self.configure()
+        self.agent.owners.add(OTHER)
+        base = self.store.period_rows(GROUP)[0]
+        foreign = GROUP - 10
+        profile = json.loads(base["profile"])
+        self.store.put_period(foreign, OTHER, {**profile, "name": "ЧУЖАЯ-42", "university": "Другой вуз"},
+                              json.loads(base["schedule"]))
+        self.dispatcher = Dispatcher()
+        self.dispatcher.include_router(build_router(self.agent, editorial_admin=0))
+        await self.send(OWNER, "/start")
+        self.assertIn("Мои группы", str(self.session.messages(OWNER)[-1].reply_markup))
+        await self.choose(OWNER, "edu:groups:list:0")
+        menu = self.session.messages(OWNER)[-1].reply_markup.inline_keyboard
+        self.assertEqual(len(menu), 1)
+        self.assertIn("M-31", menu[0][0].text)
+        self.assertNotIn("ЧУЖАЯ", menu[0][0].text)
+        before = len(self.session.messages(OWNER))
+        await self.choose(OWNER, f"edu:groups:open:{foreign}")
+        await self.choose(OWNER, f"edu:groups:schedule:{foreign}")
+        self.assertEqual(len(self.session.messages(OWNER)), before)
+        await self.choose(OWNER, f"edu:groups:open:{GROUP}")
+        self.assertIn("Расписание сохранено", self.session.messages(OWNER)[-1].text)
+        await self.choose(OWNER, f"edu:groups:schedule:{GROUP}")
+        self.assertEqual(self.store.dialog(OWNER)[1]["chat"], GROUP)
+        before = len(self.session.messages(STUDENT))
+        await self.choose(STUDENT, f"edu:groups:open:{GROUP}")
+        self.assertEqual(len(self.session.messages(STUDENT)), before)
+
+    async def test_selecting_an_existing_group_opens_its_saved_schedule(self):
+        await self.configure()
+        original = dict(self.store.period_rows(GROUP)[0])
+        await self.send(OWNER, "/edu_setup")
+        await self.send(OWNER, f"Другой вуз | Химия | Новый черновик | 4 | 7 | {original['start']} | "
+                              f"{original['end']} | UTC | 18:00 | уточнять")
+        await self.send(OWNER, "https://t.me/groupgentbiai")
+        self.assertIn("M-31", self.session.messages(OWNER)[-1].text)
+        self.assertIn("Расписание сохранено", self.session.messages(OWNER)[-1].text)
+        self.assertEqual(dict(self.store.period_rows(GROUP)[0]), original)
+
+    async def test_agreement_is_required_before_new_join(self):
+        code = await self.configure()
+        self.store.write("DELETE FROM edu_agreements WHERE user=?", STUDENT)
+        await self.send(STUDENT, f"/start edu_{code}")
+        self.assertEqual(self.store.dialog(STUDENT)[0], "agreement")
+        await self.choose(STUDENT, "edu:home:privacy")
+        self.assertIn("Конфиденциальность", self.session.messages(STUDENT)[-1].text)
+        self.assertFalse(self.store.agreed(STUDENT, AGREEMENT_VERSION))
+        await self.choose(STUDENT, "edu:home:accept")
+        self.assertTrue(self.store.agreed(STUDENT, AGREEMENT_VERSION))
+        self.assertEqual(self.store.dialog(STUDENT), ("join_name", {"code": code}))
+        await self.send(STUDENT, "Коля")
+        await self.send(STUDENT, str(STUDENT))
+        self.assertEqual(self.store.one("SELECT name FROM edu_students WHERE user=?", STUDENT)["name"], "Коля")
 
     async def test_student_name_and_telegram_identity_are_separate(self):
         code = await self.configure()

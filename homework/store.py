@@ -65,6 +65,12 @@ CREATE TABLE IF NOT EXISTS edu_progress (
     PRIMARY KEY(task,number,user),
     FOREIGN KEY(task,number) REFERENCES edu_parts(task,number)
 );
+CREATE TABLE IF NOT EXISTS edu_agreements (
+    user INTEGER NOT NULL,
+    version TEXT NOT NULL,
+    accepted_at TEXT NOT NULL,
+    PRIMARY KEY (user,version)
+);
 CREATE TABLE IF NOT EXISTS edu_dialogs (
     user INTEGER PRIMARY KEY,
     state TEXT NOT NULL,
@@ -121,6 +127,19 @@ class HomeworkStore:
 
     def clear(self, user):
         self.write("DELETE FROM edu_dialogs WHERE user=?", user)
+
+    def agreed(self, user, version):
+        return bool(self.one("SELECT 1 FROM edu_agreements WHERE user=? AND version=?", user, version))
+
+    def record_agreement(self, user, version):
+        self.write("INSERT OR IGNORE INTO edu_agreements VALUES(?,?,?)",
+                   user, version, datetime.now(timezone.utc).isoformat())
+
+    def owned_group(self, chat, user):
+        return self.one("SELECT * FROM edu_groups WHERE id=? AND owner=?", chat, user)
+
+    def owned_groups(self, user, *, limit, offset):
+        return self.all("SELECT * FROM edu_groups WHERE owner=? ORDER BY id LIMIT ? OFFSET ?", user, limit, offset)
 
     def reserve_model_request(self, limit: int) -> bool:
         now = datetime.now(timezone.utc)

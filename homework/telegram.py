@@ -22,6 +22,7 @@ from aiogram.types import (
 from core.llm import LLMError
 from homework.agent import ADMINS, ASSIGNMENT_HINT, HomeworkAgent, discipline_options, profile_from_text, text_preview
 from homework.nlp import Assignment, Brief, NLPResponseError, Part, claim_number, week_parity
+from homework.privacy import AGREEMENT_VERSION, PRIVACY, TERMS
 from homework.schedule_knitu import is_knitu, is_knitu_group_url, load_schedule as load_knitu_schedule
 from homework.schedule_web import date_in_text, fetch_timetable, group_in_text, search_timetable, timetable_excerpt
 
@@ -157,10 +158,13 @@ def profile_input(step, text, answers):
         raise ValueError("Выберите правило кнопкой или напишите «уточнять» либо «к паре».")
 
 
-def menu_markup(owner, can_resume):
+def menu_markup(owner, can_resume, has_groups=False):
     rows = [
         (("Вступить в группу", "edu:home:join"), ("Мои задания", "edu:home:tasks")),
+        (("Пользовательское соглашение", "edu:home:terms"), ("Конфиденциальность", "edu:home:privacy")),
     ]
+    if owner or has_groups:
+        rows.insert(0, (("Мои группы", "edu:groups:list:0"),))
     if owner:
         rows.insert(0, (("Настроить учебную группу", "edu:home:setup"),))
         if can_resume:
@@ -245,6 +249,108 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
     async def answer(message, text, **kwargs):
         return await message.answer(text, parse_mode=None, **kwargs)
 
+    async def require_agreement(user, action, *, code=""):
+        if store.agreed(user, AGREEMENT_VERSION):
+            return True
+        store.set_dialog(user, "agreement", {"action": action, "code": code, "version": AGREEMENT_VERSION})
+        await agent.tell(
+            user, "Перед настройкой или регистрацией прочитайте правила и уведомление о конфиденциальности. "
+            "Чтобы продолжить, подтвердите согласие.",
+            reply_markup=buttons(
+                (("Пользовательское соглашение", "edu:home:terms"), ("Конфиденциальность", "edu:home:privacy")),
+                (("Прочитал и согласен", "edu:home:accept"),),
+            ),
+        )
+        return False
+
+    def group_profile(group):
+        active = agent.period(group["id"])
+        periods = store.period_rows(group["id"]) if active is None else []
+        period = active or (periods[0] if periods else None)
+        return period, json.loads(period["profile"]) if period else {}, bool(active)
+
+    async def show_owned_groups(user, page=0):
+        size = 10
+        groups = store.owned_groups(user, limit=size + 1, offset=page * size)
+        if not groups:
+            await agent.tell(user, "На этой странице нет привязанных вами групп." if page else
+                             "Вы ещё не привязали учебную группу.")
+            return
+        rows = []
+        for group in groups[:size]:
+            _, profile, _ = group_profile(group)
+            name = text_preview(f"{profile.get('name', 'Учебная группа')} · {profile.get('university', '')}", 64)
+            rows.append(((name, f"edu:groups:open:{group['id']}"),))
+        navigation = []
+        if page:
+            navigation.append(("← Назад", f"edu:groups:list:{page-1}"))
+        if len(groups) > size:
+            navigation.append(("Дальше →", f"edu:groups:list:{page+1}"))
+        if navigation:
+            rows.append(tuple(navigation))
+        await agent.tell(user, "Группы, которые вы привязали:", reply_markup=buttons(*rows))
+
+    async def show_owned_group(user, group):
+        period, profile, active = group_profile(group)
+        chat = group["id"]
+        lines = [f"{profile.get('name', 'Учебная группа')} · {profile.get('university', '')}",
+                 f"Код для подключения студентов: {group['code']}"]
+        if period:
+            label = "Активный семестр" if active else "Сохранённый семестр"
+            start = date.fromisoformat(period["start"]).strftime("%d.%m.%Y")
+            end = date.fromisoformat(period["end"]).strftime("%d.%m.%Y")
+            lines.append(f"{label}: {profile['semester']} · {profile['course']}-й курс · {start}–{end}")
+            lines.append("Расписание сохранено.")
+        await agent.tell(user, "\n".join(lines), reply_markup=buttons(
+            (("Обновить расписание", f"edu:groups:schedule:{chat}"),),
+            (("Добавить новый семестр", f"edu:groups:semester:{chat}"),),
+            (("← Мои группы", "edu:groups:list:0"),),
+        ))
+
+    async def edit_owned_group(user, group, action):
+        if user not in agent.owners or not group or not await agent.member(group["id"], user, admin=True):
+            await agent.tell(user, "Группа не найдена или у вас больше нет прав администратора.")
+            return
+        chat = group["id"]
+        if action == "semester":
+            await begin_profile(user, {"chat": chat})
+            return
+        period = agent.period(chat)
+        if not period:
+            await agent.tell(user, "Сейчас нет активного семестра. Добавьте новый семестр.",
+                             reply_markup=buttons((("Добавить новый семестр", f"edu:groups:semester:{chat}"),)))
+            return
+        store.set_dialog(user, "schedule", {
+            "chat": chat, "profile": json.loads(period["profile"]), "period": period["id"],
+        })
+        await agent.tell(user, "Пришлите новое полное расписание текущего семестра или запустите поиск.",
+                         reply_markup=schedule_keyboard())
+
+    @router.callback_query(F.data.regexp(r"^edu:groups:(?:list:\d{1,5}|(?:open|schedule|semester):-\d{1,18})$"))
+    async def owner_groups_click(call: CallbackQuery):
+        if not call.message or call.message.chat.type != ChatType.PRIVATE:
+            await call.answer("Откройте личный чат с ботом.", show_alert=True)
+            return
+        user = call.from_user.id
+        _, _, action, number = call.data.split(":")
+        if action == "list":
+            if user not in agent.owners and not store.owned_groups(user, limit=1, offset=0):
+                await call.answer("У вас нет привязанных групп.", show_alert=True)
+                return
+            await call.answer()
+            await show_owned_groups(user, int(number))
+            return
+        group = store.owned_group(int(number), user)
+        if not group:
+            await call.answer("Эта группа недоступна.", show_alert=True)
+            return
+        await call.answer()
+        if action == "open":
+            await show_owned_group(user, group)
+        else:
+            async with agent.dialog_locks.setdefault(user, asyncio.Lock()):
+                await edit_owned_group(user, group, action)
+
     async def ask_profile_step(user, answers):
         step = len(answers)
         prompt, options = PROFILE_STEPS[step]
@@ -291,7 +397,12 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
             label = "@" + (chat.username or public[1])
         linked_group = store.one("SELECT owner FROM edu_groups WHERE id=?", target_id)
         if linked_group:
-            raise ValueError("Эта группа уже привязана. Для неё можно обновить семестр или расписание.")
+            if linked_group["owner"] != user:
+                raise ValueError("Этот чат уже привязан.")
+            await agent.tell(user, "Эта группа уже привязана. Открываю её настройки.",
+                             reply_markup=ReplyKeyboardRemove())
+            await show_owned_group(user, store.owned_group(target_id, user))
+            return
         data["target_chat"] = target_id
         data.pop("request_id", None)
         await agent.tell(user, f"Группа выбрана: {label}.", reply_markup=ReplyKeyboardRemove())
@@ -328,6 +439,8 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
             await ask_group_target(user, data)
 
     async def begin_profile(user, data=None):
+        if not data and not await require_agreement(user, "setup"):
+            return
         store.set_dialog(user, "profile_steps", data or {})
         await ask_profile_step(user, [])
 
@@ -420,6 +533,8 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
                          reply_markup=schedule_keyboard())
 
     async def ask_student_name(user, code=""):
+        if not await require_agreement(user, "join", code=code):
+            return
         store.set_dialog(user, "join_name", {"code": code})
         await agent.tell(user, "Как к тебе обращаться? Напиши имя для общения с ботом.")
 
@@ -441,20 +556,34 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
         else:
             await agent.tell(user, "Профиль подтверждён. Теперь введи код учебной группы из её инструкции.")
 
-    @router.callback_query(F.data.regexp(r"^edu:(?:home:(?:setup|resume|join|identity|tasks|confirm|find|groupcode|photo)|profile:[789]:[01])$"))
+    @router.callback_query(F.data.regexp(r"^edu:(?:home:(?:setup|resume|join|identity|tasks|terms|privacy|accept|confirm|find|groupcode|photo)|profile:[789]:[01])$"))
     async def menu_click(call: CallbackQuery):
         if not call.message or call.message.chat.type != ChatType.PRIVATE:
             await call.answer("Откройте личный чат с ботом.", show_alert=True)
             return
         user = call.from_user.id
         _, category, action, *index = call.data.split(":")
-        if action not in {"join", "identity", "tasks"} and user not in agent.owners:
+        if action not in {"join", "identity", "tasks", "terms", "privacy", "accept"} and user not in agent.owners:
             await call.answer("Настройка доступна владельцу.", show_alert=True)
             return
         await call.answer()
         async with agent.dialog_locks.setdefault(user, asyncio.Lock()):
             state, data = store.dialog(user)
-            if category == "profile":
+            if action in {"terms", "privacy"}:
+                await agent.tell(user, TERMS if action == "terms" else PRIVACY)
+            elif action == "accept":
+                if state != "agreement" or data.get("version") != AGREEMENT_VERSION:
+                    await agent.tell(user, "Откройте регистрацию или настройку через /start.")
+                    return
+                if data["action"] == "setup" and user not in agent.owners:
+                    await agent.tell(user, "Настройка доступна владельцу.")
+                    return
+                store.record_agreement(user, AGREEMENT_VERSION)
+                if data["action"] == "setup":
+                    await begin_profile(user)
+                else:
+                    await ask_student_name(user, data.get("code", ""))
+            elif category == "profile":
                 step = int(action)
                 if state == "profile_steps" and len(data.get("answers", [])) == step:
                     await advance_profile(user, data, PROFILE_STEPS[step][1][int(index[0])][1])
@@ -523,6 +652,14 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
         store.clear(user)
         await agent.tell(user, f"{name}, регистрация подтверждена. Свои задания можно открыть командой /edu_tasks.")
 
+    @router.message(PRIVATE, Command("edu_privacy", "edu_terms"))
+    async def legal(message: Message, command: CommandObject):
+        await answer(message, PRIVACY if command.command == "edu_privacy" else TERMS)
+
+    @router.message(PRIVATE, Command("edu_groups"))
+    async def groups(message: Message):
+        await show_owned_groups(message.from_user.id)
+
     @router.message(PRIVATE, Command("edu_help"))
     async def help_(message: Message):
         await answer(message, "/edu_join — регистрация студента, /edu_tasks — свои задания, "
@@ -549,20 +686,7 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
                 await begin_profile(user)
             return
         group = store.one("SELECT * FROM edu_groups WHERE code=? AND owner=?", (command.args or "").strip(), user)
-        if not group or not await agent.member(group["id"], user, admin=True):
-            await answer(message, "Группа не найдена или у вас больше нет прав администратора.")
-            return
-        if command.command == "edu_semester":
-            await begin_profile(user, {"chat": group["id"]})
-            return
-        period = agent.period(group["id"])
-        if not period:
-            await answer(message, "Нет активного семестра. Введите /edu_semester и код группы.")
-            return
-        store.set_dialog(user, "schedule", {
-            "chat": group["id"], "profile": json.loads(period["profile"]), "period": period["id"],
-        })
-        await answer(message, "Пришлите новое полное расписание текущего семестра текстом или фото.")
+        await edit_owned_group(user, group, "semester" if command.command == "edu_semester" else "schedule")
 
     @router.message(PRIVATE, Command("edu_confirm"))
     async def confirm(message: Message):
@@ -598,6 +722,7 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
             state, _ = store.dialog(user)
             await answer(message, "Учебный агент. Что хотите сделать?", reply_markup=menu_markup(
                 user in agent.owners, state in {"profile_steps", "group_target", "schedule", "schedule_confirm", "group_code", "bind"},
+                bool(store.owned_groups(user, limit=1, offset=0)),
             ))
         else:
             await ask_student_name(user, code)
