@@ -43,6 +43,13 @@ CREATE TABLE IF NOT EXISTS edu_tasks (
     due_kind TEXT,
     UNIQUE(chat,source)
 );
+CREATE TABLE IF NOT EXISTS edu_task_intake (
+    task INTEGER PRIMARY KEY REFERENCES edu_tasks(id),
+    author INTEGER NOT NULL,
+    stage TEXT NOT NULL,
+    prompt INTEGER,
+    data TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS edu_parts (
     task INTEGER NOT NULL REFERENCES edu_tasks(id),
     number INTEGER NOT NULL,
@@ -172,6 +179,17 @@ class HomeworkStore:
             "VALUES(?,?,?,?,?,'draft')", chat, period, source, source_text, posted,
         )
         return self.one("SELECT * FROM edu_tasks WHERE chat=? AND source=?", chat, source)
+
+    def intake_state(self, task):
+        row = self.one("SELECT * FROM edu_task_intake WHERE task=?", task)
+        return (row, json.loads(row["data"])) if row else (None, {})
+
+    def save_intake(self, task, author, stage, data, prompt=None):
+        self.write(
+            "INSERT INTO edu_task_intake(task,author,stage,prompt,data) VALUES(?,?,?,?,?) "
+            "ON CONFLICT(task) DO UPDATE SET stage=excluded.stage,prompt=excluded.prompt,data=excluded.data",
+            task, author, stage, prompt, json.dumps(data, ensure_ascii=False),
+        )
 
     def publish_task(self, task, subject, title, due, due_kind, parts):
         with self.transaction() as con:

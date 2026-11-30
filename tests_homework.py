@@ -15,7 +15,7 @@ from aiogram.client.session.base import BaseSession
 from aiogram.methods import AnswerCallbackQuery, GetChat, GetChatMember, GetMe, SendMessage
 from aiogram.types import ChatMemberAdministrator, ChatMemberLeft, ChatMemberMember, InlineKeyboardMarkup, Message, Update, User
 
-from homework.agent import HomeworkAgent, deadline_for, profile_from_text
+from homework.agent import HomeworkAgent, deadline_for, discipline_options, profile_from_text
 from homework.nlp import Assignment, Brief, HomeworkNLP, Lesson, LessonTurn, NLPResponseError, Part, StudySchedule, claim_number, next_lesson
 from homework.store import HomeworkStore
 from homework.schedule_knitu import faculty_items, group_identifier, parse_week
@@ -127,16 +127,26 @@ class HomeworkFlow(unittest.IsolatedAsyncioTestCase):
         await self.dispatcher.feed_update(self.bot, Update(update_id=self.index, message=Message.model_validate(data)))
         return data
 
-    async def choose(self, user, data):
+    async def choose(self, user, data, chat=None, message_id=None):
         self.index += 1
         update = Update.model_validate({
             "update_id": self.index, "callback_query": {
                 "id": str(self.index), "from": account(user), "chat_instance": "fake", "data": data,
-                "message": {"message_id": self.index, "date": datetime.now(timezone.utc),
-                            "chat": {"id": user, "type": "private"}, "from": account(BOT_ID)},
+                "message": {"message_id": message_id or self.index, "date": datetime.now(timezone.utc),
+                            "chat": {"id": chat or user, "type": "supergroup" if chat else "private"},
+                            "from": account(BOT_ID)},
             },
         })
         await self.dispatcher.feed_update(self.bot, update)
+
+    async def select_discipline(self, user=OWNER, index=0, task=None):
+        task = task or self.store.one("SELECT id FROM edu_tasks ORDER BY id DESC LIMIT 1")["id"]
+        draft, _ = self.store.intake_state(task)
+        await self.choose(user, f"edu:draft:subject:{task}:{index}", chat=GROUP, message_id=draft["prompt"])
+
+    def bot_reply(self, message_id):
+        return {"message_id": message_id, "date": datetime.now(timezone.utc),
+                "chat": {"id": GROUP, "type": "supergroup"}, "from": account(BOT_ID)}
 
     async def configure(self):
         today = datetime.now(timezone.utc).date()
@@ -301,6 +311,8 @@ class HomeworkFlow(unittest.IsolatedAsyncioTestCase):
         photo = await self.send(OWNER, "/task Маркетинг", GROUP, photo=True)
         self.assertTrue(self.agent.read_message.await_args.args[0].photo)
         await self.send(OWNER, "/task", GROUP, reply=photo)
+        self.nlp.assignment.assert_not_awaited()
+        await self.select_discipline()
         self.assertEqual(self.nlp.assignment.await_count, 1)
         await self.send(STUDENT, "Я четвёртый беру", GROUP, reply=photo)
         student_delivery = self.session.messages(STUDENT)[-1]
@@ -362,6 +374,40 @@ class HomeworkFlow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(first["profile"])["semester"], 5)
         self.assertTrue(self.store.one("SELECT 1 FROM edu_students WHERE chat=? AND user=?", GROUP, STUDENT))
 
+    async def test_task_asks_for_unique_discipline_types_and_preserves_condition(self):
+        self.nlp.schedule.return_value = StudySchedule(lessons=[
+            Lesson(subject="Информационное право", weekday=2, at="09:00", kind="ЛЕКЦ"),
+            Lesson(subject="Информационное право", weekday=3, at="09:00", kind="ПЗ", weeks="odd"),
+            Lesson(subject="Информационное право (ПЗ)", weekday=3, at="09:00", weeks="even"),
+        ])
+        await self.configure()
+        await self.send(OWNER, "/task", GROUP)
+        initial = self.store.intake_state(1)[0]
+        self.assertEqual(initial["stage"], "body")
+        self.assertIn("Пришлите условие", self.session.messages(GROUP)[-1].text)
+        condition = "Найти товарный знак и указать, кто правообладатель."
+        await self.send(OTHER, "Это ответ не автора", GROUP, reply=self.bot_reply(initial["prompt"]))
+        self.assertEqual(self.store.intake_state(1)[0]["stage"], "body")
+        await self.send(OWNER, condition, GROUP, reply=self.bot_reply(initial["prompt"]))
+        choices = self.session.messages(GROUP)[-1].reply_markup.inline_keyboard
+        self.assertEqual([row[0].text for row in choices],
+                         ["Информационное право · лекция", "Информационное право · практика"])
+        await self.select_discipline(OTHER, index=1)
+        self.nlp.assignment.assert_not_awaited()
+        self.nlp.assignment.return_value = Assignment(
+            is_homework=True, subject="Неверная догадка", due_type="unclear",
+            questions=["Кто правообладатель?"],
+        )
+        await self.select_discipline(index=1)
+        response = self.session.messages(GROUP)[-1].text
+        self.assertIn("Укажите срок", response)
+        self.assertNotIn("Кто правообладатель?", response)
+        pending = self.store.intake_state(1)[0]
+        due = (datetime.now(timezone.utc) + timedelta(days=5)).strftime("%Y-%m-%d 18:00")
+        await self.send(OWNER, due, GROUP, reply=self.bot_reply(pending["prompt"]))
+        self.assertIn("Информационное право (практика)", self.session.messages(GROUP)[-1].text)
+        self.assertEqual(self.store.one("SELECT text FROM edu_parts")["text"], condition)
+
     async def test_unresolved_deadline_stays_in_draft(self):
         await self.configure()
         self.nlp.assignment.return_value = Assignment(
@@ -369,8 +415,9 @@ class HomeworkFlow(unittest.IsolatedAsyncioTestCase):
             due_type="unclear", questions=["Когда сдавать?"],
         )
         await self.send(OWNER, "/task Маркетинг", GROUP)
+        await self.select_discipline()
         self.assertEqual(self.store.one("SELECT status FROM edu_tasks")["status"], "draft")
-        self.assertIn("Когда сдавать?", self.session.messages(GROUP)[-1].text)
+        self.assertIn("Укажите срок", self.session.messages(GROUP)[-1].text)
         self.assertFalse(self.store.all("SELECT * FROM edu_parts"))
 
 
@@ -477,6 +524,22 @@ class ScheduleTests(unittest.TestCase):
                 self.assertFalse(restored.reserve_model_request(1))
             finally:
                 restored.close()
+
+    def test_lesson_type_deduplication_and_next_practice_deadline(self):
+        lessons = [
+            {"subject": "Право", "kind": "ЛЕКЦ", "weekday": 2, "at": "09:00"},
+            {"subject": "Право (ПЗ)", "weekday": 3, "at": "09:00"},
+            {"subject": "Право", "kind": "практическое занятие", "weekday": 4, "at": "09:00"},
+            {"subject": "Право", "weekday": 4, "at": "10:00"},
+        ]
+        self.assertEqual([x["kind"] for x in discipline_options(lessons)], ["лекция", "практика"])
+        start, end = "2026-11-02", "2026-12-30"
+        period = {"profile": json.dumps({"zone": "UTC", "default": "к паре"}), "start": start, "end": end,
+                  "schedule": json.dumps(lessons)}
+        parsed = Assignment(is_homework=True, subject="Право", due_type="next_class")
+        reference = datetime(2026, 11, 2, 10, tzinfo=timezone.utc)
+        self.assertEqual(deadline_for(parsed, period, reference, lesson_kind="практика")[0],
+                         datetime(2026, 11, 4, 9, tzinfo=timezone.utc))
 
     def test_deadlines_and_claims(self):
         profile = profile_from_text("Вуз | Маркетинг | М-31 | 3 | 5 | 2026-11-01 | 2026-12-30 | UTC | 09:00 | к паре")

@@ -15,13 +15,13 @@ from aiogram.enums import ChatType
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandObject, Filter
 from aiogram.types import (
-    CallbackQuery, ChatMemberUpdated, InlineKeyboardButton, InlineKeyboardMarkup,
-    KeyboardButton, KeyboardButtonRequestChat, Message, ReplyKeyboardMarkup, ReplyKeyboardRemove,
+    CallbackQuery, ChatMemberUpdated, ForceReply, InlineKeyboardButton, InlineKeyboardMarkup,
+    KeyboardButton, KeyboardButtonRequestChat, Message, ReplyKeyboardMarkup, ReplyKeyboardRemove, ReplyParameters,
 )
 
 from core.llm import LLMError
-from homework.agent import ADMINS, ASSIGNMENT_HINT, HomeworkAgent, profile_from_text, text_preview
-from homework.nlp import Brief, NLPResponseError, claim_number, week_parity
+from homework.agent import ADMINS, ASSIGNMENT_HINT, HomeworkAgent, discipline_options, profile_from_text, text_preview
+from homework.nlp import Assignment, Brief, NLPResponseError, Part, claim_number, week_parity
 from homework.schedule_knitu import is_knitu, is_knitu_group_url, load_schedule as load_knitu_schedule
 from homework.schedule_web import date_in_text, fetch_timetable, group_in_text, search_timetable, timetable_excerpt
 
@@ -219,7 +219,7 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
         return bool(store.one("SELECT 1 FROM edu_groups WHERE id=?", message.chat.id))
 
     async def answer(message, text, **kwargs):
-        await message.answer(text, parse_mode=None, **kwargs)
+        return await message.answer(text, parse_mode=None, **kwargs)
 
     async def ask_profile_step(user, answers):
         step = len(answers)
@@ -653,8 +653,145 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
         ]
         await agent.tell(user, "Открытые задания:", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
 
+    async def task_subjects(row, author, data, page=0):
+        options = data["options"]
+        page_size = 12
+        if not 0 <= page * page_size < len(options):
+            return
+        start = page * page_size
+        rows = []
+        for index, option in enumerate(options[start:start+page_size], start=start):
+            label = f" · {option['kind']}" if option["kind"] else ""
+            title = text_preview(option["subject"], 64 - len(label)) + label
+            rows.append(((title, f"edu:draft:subject:{row['id']}:{index}"),))
+        navigation = []
+        if page:
+            navigation.append(("← Назад", f"edu:draft:page:{row['id']}:{page-1}"))
+        if start + page_size < len(options):
+            navigation.append(("Дальше →", f"edu:draft:page:{row['id']}:{page+1}"))
+        if navigation:
+            rows.append(tuple(navigation))
+        prompt = await agent.tell(
+            row["chat"], f"Задание #{row['id']}. Теперь укажите дисциплину и тип занятия из расписания.",
+            reply_markup=buttons(*rows),
+            reply_parameters=ReplyParameters(message_id=row["source"], allow_sending_without_reply=True),
+        )
+        store.save_intake(row["id"], author, "subject", data, prompt.message_id)
+
+    async def ask_deadline(row, author, data):
+        next_available = data["assignment"]["due_type"] != "next_class"
+        suffix = (" или выберите следующую пару." if next_available else
+                  ". Подходящей следующей пары нет в расписании.")
+        prompt = await agent.tell(
+            row["chat"], f"Дисциплина выбрана: {data['assignment']['subject']}. Укажите срок: "
+            "ответьте на это сообщение датой и временем в формате ГГГГ-ММ-ДД ЧЧ:ММ" + suffix,
+            reply_markup=(buttons((("К следующей паре", f"edu:draft:next:{row['id']}:0"),))
+                          if next_available else None),
+        )
+        store.save_intake(row["id"], author, "deadline", data, prompt.message_id)
+
+    async def publish_or_deadline(row, author, data, assignment):
+        data["assignment"] = assignment.model_dump(mode="json")
+        # Save the selected type before atomic publication so reminders and updates use it.
+        store.save_intake(row["id"], author, "deadline", data)
+        if await agent.publish_draft(row, assignment, lesson_kind=data.get("lesson_kind", "")):
+            store.save_intake(row["id"], author, "done", {"lesson_kind": data.get("lesson_kind", "")})
+        else:
+            await ask_deadline(row, author, data)
+
+    async def task_author(chat, author, user):
+        if author == user:
+            return True
+        owner = store.one("SELECT owner FROM edu_groups WHERE id=?", chat)
+        return bool(owner and owner["owner"] == user and await agent.member(chat, user, admin=True))
+
+    @router.callback_query(F.data.regexp(r"^edu:draft:(?:subject|page|next):\d{1,15}:\d{1,3}$"))
+    async def draft_click(call: CallbackQuery):
+        if not call.message or call.message.chat.type not in {ChatType.GROUP, ChatType.SUPERGROUP}:
+            await call.answer("Выберите вариант в группе задания.", show_alert=True)
+            return
+        _, _, action, number, value = call.data.split(":")
+        task_id, selection = int(number), int(value)
+        chat, user = call.message.chat.id, call.from_user.id
+        async with agent.task_locks.setdefault(task_id, asyncio.Lock()):
+            row = store.one("SELECT * FROM edu_tasks WHERE id=? AND chat=? AND status='draft'", task_id, chat)
+            state, data = store.intake_state(task_id)
+            if not row or not state or state["prompt"] != call.message.message_id:
+                await call.answer("Эта кнопка устарела.", show_alert=True)
+                return
+            author = state["author"]
+            if not await task_author(chat, author, user):
+                await call.answer("Выбор доступен автору задания или владельцу группы.", show_alert=True)
+                return
+            await call.answer()
+            if state["stage"] == "subject" and action == "page":
+                await task_subjects(row, author, data, selection)
+            elif state["stage"] == "subject" and action == "subject":
+                if selection >= len(data["options"]):
+                    return
+                option = data["options"][selection]
+                try:
+                    parsed = (Assignment.model_validate(data["assignment"]) if "assignment" in data
+                              else await agent.parse_task(row, row["source_text"], forced=True))
+                except (LLMError, TimeoutError, ValueError):
+                    # An explicitly submitted condition is still usable even without model metadata.
+                    parsed = Assignment(is_homework=True)
+                task = parsed.model_copy(update={
+                    "is_homework": True, "subject": option["subject"],
+                    "parts": parsed.parts or [Part(number=1, text=row["source_text"])], "questions": [],
+                })
+                data["lesson_kind"] = option["kind"]
+                await publish_or_deadline(row, author, data, task)
+            elif state["stage"] == "deadline" and action == "next":
+                task = Assignment.model_validate(data["assignment"]).model_copy(
+                    update={"due_type": "next_class", "due_at": None}
+                )
+                await publish_or_deadline(row, author, data, task)
+
+    async def draft_reply(message):
+        reply = message.reply_to_message
+        if not reply or not reply.from_user or reply.from_user.id != message.bot.id:
+            return False
+        chat, user = message.chat.id, message.from_user.id
+        draft = store.one(
+            "SELECT d.task FROM edu_task_intake d JOIN edu_tasks t ON t.id=d.task "
+            "WHERE t.chat=? AND t.status='draft' AND d.prompt=? AND d.stage IN ('body','deadline')",
+            chat, reply.message_id,
+        )
+        if not draft:
+            return False
+        async with agent.task_locks.setdefault(draft["task"], asyncio.Lock()):
+            row = store.one("SELECT * FROM edu_tasks WHERE id=? AND status='draft'", draft["task"])
+            state, data = store.intake_state(draft["task"])
+            if not row or not state or state["prompt"] != reply.message_id:
+                return True
+            if not await task_author(chat, state["author"], user):
+                return True
+            try:
+                if state["stage"] == "body":
+                    text = await agent.read_message(message)
+                    if not text:
+                        raise ValueError("Пришлите условие текстом или приложите читаемое фото.")
+                    store.write("UPDATE edu_tasks SET source_text=? WHERE id=?", text, row["id"])
+                    await start_subject_selection(row, state["author"], data)
+                else:
+                    value = (message.text or "").strip()
+                    try:
+                        due = datetime.strptime(value, "%Y-%m-%d %H:%M")
+                    except ValueError:
+                        raise ValueError("Напишите срок в формате ГГГГ-ММ-ДД ЧЧ:ММ, например 2026-12-10 18:00.") from None
+                    assignment = Assignment.model_validate(data["assignment"]).model_copy(
+                        update={"due_type": "explicit", "due_at": due}
+                    )
+                    await publish_or_deadline(row, state["author"], data, assignment)
+            except ValueError as exc:
+                await answer(message, str(exc))
+        return True
+
     @router.message(GROUP, F.from_user, F.text, linked)
     async def claim_or_text(message: Message):
+        if await draft_reply(message):
+            return
         text = message.text.strip()
         if text.startswith("/") and not re.match(r"^/task(?:@\w+)?(?:\s|$)", text):
             return
@@ -668,13 +805,23 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
     async def photo(message: Message):
         if message.document and not (message.document.mime_type or "").startswith("image/"):
             return
+        if await draft_reply(message):
+            return
         caption = (message.caption or "").strip()
         await intake(message, forced=bool(re.match(r"^/task(?:@\w+)?(?:\s|$)", caption)))
 
+    async def start_subject_selection(row, author, data=None):
+        data = data or {}
+        period = store.one("SELECT schedule FROM edu_periods WHERE id=?", row["period"])
+        options = discipline_options(json.loads(period["schedule"]))
+        if not options:
+            await agent.tell(row["chat"], "В расписании нет дисциплин. Попросите владельца обновить расписание.")
+            return
+        data["options"] = options
+        await task_subjects(row, author, data)
+
     async def intake(message, *, forced):
         chat = message.chat.id
-        if not store.one("SELECT 1 FROM edu_groups WHERE id=?", chat):
-            return
         period = agent.period(chat, message.date)
         if not period:
             if forced:
@@ -685,18 +832,42 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
         stored = store.one("SELECT * FROM edu_tasks WHERE chat=? AND source=?", chat, source)
         if stored and (stored["status"] != "draft" or not forced):
             return
+        author = message.from_user.id
+        if stored:
+            state, _ = store.intake_state(stored["id"])
+            if state and not await task_author(chat, state["author"], author):
+                return
+            if state:
+                author = state["author"]
         try:
             text = await agent.read_message(original)
             if original != message:
                 text = f"{text}\n{message.text or message.caption or ''}"
-            if not text:
-                raise ValueError("Пришлите текст или фото задания.")
+            if forced:
+                text = re.sub(r"(?m)^/task(?:@\w+)?(?=\s|$)[ \t]*", "", text).strip()[:12000]
+            if not forced and not text:
+                return
             if not forced and (original.photo or original.document) and not (
                 ASSIGNMENT_HINT.search(text) or re.search(r"(?m)^\s*\d{1,2}[).]\s+", text)
             ):
                 return
             row = stored or store.put_task(chat, period["id"], source, text, original.date.isoformat())
-            await agent.open_task(row, text, forced=forced)
+            if stored:
+                store.write("UPDATE edu_tasks SET source_text=? WHERE id=?", text, row["id"])
+            if not text:
+                prompt = await answer(message, "Пришлите условие задания текстом или фото ответом на это сообщение.",
+                                      reply_markup=ForceReply(selective=True),
+                                      reply_parameters=ReplyParameters(message_id=message.message_id))
+                store.save_intake(row["id"], author, "body", {}, prompt.message_id)
+                return
+            if forced:
+                await start_subject_selection(row, author)
+                return
+            parsed = await agent.parse_task(row, text, forced=False)
+            if parsed.is_homework:
+                await start_subject_selection(row, author, {"assignment": parsed.model_dump(mode="json")})
+            else:
+                store.write("UPDATE edu_tasks SET status='ignored' WHERE id=? AND status='draft'", row["id"])
         except (LLMError, TimeoutError):
             if forced:
                 await answer(message, "Распознавание временно недоступно. Ответьте /task на исходный пост, чтобы повторить.")

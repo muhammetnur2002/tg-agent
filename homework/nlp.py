@@ -60,7 +60,7 @@ class StudySchedule(BaseModel):
 
 class Part(BaseModel):
     number: int = Field(ge=1, le=99)
-    text: Text
+    text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=12000)]
 
 
 class Assignment(BaseModel):
@@ -212,6 +212,9 @@ class HomeworkNLP:
             "Одно задание без нумерации становится пунктом 1. Подбирай название дисциплины из subjects "
             "только при уверенном совпадении. Указанный срок преобразуй относительно reference. "
             "Не додумывай время, если дана только дата: укажи due_at с 23:59 и добавь вопрос о времени. "
+            "Вопросы и пункты внутри самого условия — часть задания. Не превращай их в вопросы к автору. "
+            "В questions спрашивай только о недостающем условии, дисциплине или дедлайне. "
+            "Перечисление действий для одной работы сохраняй одним пунктом. "
             "При неясном сроке или неполном фото добавь вопросы. forced означает, что автор пометил "
             "сообщение как задание, но всё ещё может требоваться уточнение.",
             text=text, subjects=subjects, reference=reference, forced=forced,

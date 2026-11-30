@@ -13,7 +13,7 @@ from aiogram.enums import ChatMemberStatus
 from aiogram.exceptions import TelegramAPIError
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 
-from homework.nlp import Assignment, Brief, HomeworkNLP, Lesson, next_lesson, read_image
+from homework.nlp import Assignment, Brief, HomeworkNLP, Lesson, next_lesson, normalized, read_image
 
 log = logging.getLogger(__name__)
 
@@ -60,7 +60,37 @@ def work_buttons(task: int, part: int) -> InlineKeyboardMarkup:
     ]])
 
 
-def deadline_for(data: Assignment, period, reference: datetime) -> tuple[datetime | None, str]:
+LESSON_KINDS = {
+    "лекц": "лекция", "лек": "лекция", "лекция": "лекция",
+    "пз": "практика", "пр": "практика", "практическое занятие": "практика", "практика": "практика",
+    "лаб": "лабораторная", "лр": "лабораторная", "лабораторная работа": "лабораторная",
+    "сем": "семинар", "семинар": "семинар",
+}
+
+
+def lesson_identity(lesson):
+    name = lesson["subject"].strip()
+    kind = (lesson.get("kind") or "").strip()
+    if not kind:
+        match = re.search(r"\s*\(([^()]+)\)$", name)
+        if match and normalized(match[1]) in LESSON_KINDS:
+            name, kind = name[:match.start()], match[1]
+    return name, LESSON_KINDS.get(normalized(kind), normalized(kind))
+
+
+def discipline_options(schedule):
+    options = {}
+    for lesson in schedule:
+        name, kind = lesson_identity(lesson)
+        options.setdefault((normalized(name), kind), {"subject": name, "kind": kind})
+    typed_names = {name for name, kind in options if kind}
+    return [options[key] for key in sorted(options)
+            if key[1] or key[0] not in typed_names]
+
+
+def deadline_for(
+    data: Assignment, period, reference: datetime, *, lesson_kind: str = "",
+) -> tuple[datetime | None, str]:
     profile = json.loads(period["profile"])
     zone = ZoneInfo(profile["zone"])
     if data.due_type == "explicit" and data.due_at:
@@ -69,7 +99,11 @@ def deadline_for(data: Assignment, period, reference: datetime) -> tuple[datetim
     if data.subject and (data.due_type == "next_class" or (
         data.due_type == "unspecified" and profile["default"] == "к паре"
     )):
-        lessons = [Lesson.model_validate(lesson) for lesson in json.loads(period["schedule"])]
+        lessons = []
+        for lesson in json.loads(period["schedule"]):
+            name, kind = lesson_identity(lesson)
+            if not lesson_kind or lesson_kind == kind:
+                lessons.append(Lesson.model_validate({**lesson, "subject": name}))
         start = date.fromisoformat(period["start"])
         end = date.fromisoformat(period["end"])
         schedule_start = max(start, date.fromisoformat(profile.get("schedule_from", period["start"])))
@@ -90,6 +124,7 @@ class HomeworkAgent:
         self.intake = asyncio.Semaphore(3)
         self.dialog_locks: dict[int, asyncio.Lock] = {}
         self.delivery_lock = asyncio.Lock()
+        self.task_locks: dict[int, asyncio.Lock] = {}
 
     async def tell(self, chat, text, **kwargs):
         return await self.bot.send_message(chat, text, parse_mode=None, **kwargs)
@@ -151,6 +186,7 @@ class HomeworkAgent:
                 new_due, _ = deadline_for(
                     Assignment(is_homework=True, subject=task["subject"], due_type="next_class"),
                     period, datetime.fromisoformat(task["posted"]),
+                    lesson_kind=self.store.intake_state(task["id"])[1].get("lesson_kind", ""),
                 )
                 if not new_due:
                     unresolved.append(str(task["id"]))
@@ -182,8 +218,9 @@ class HomeworkAgent:
         bot = await self.bot.get_me()
         await self.tell(
             chat,
-            "Учебный агент подключён. Чтобы добавить домашку, отправьте /task, условие "
-            "и дисциплину. Срок укажите датой или словами «к следующей паре». "
+            "Учебный агент подключён. Чтобы добавить домашку, отправьте /task и условие. "
+            "Затем выберите дисциплину и тип занятия из расписания. Срок можно указать датой "
+            "или словами «к следующей паре». "
             "Можно прикрепить фото или ответить командой /task на фото.\n"
             "Чтобы взять пункт, ответьте на карточку или исходное задание: «Я беру №4».\n"
             f"Для личных напоминаний откройте https://t.me/{bot.username}?start=edu_{group['code']} "
@@ -194,28 +231,35 @@ class HomeworkAgent:
         self.store.clear(user)
         return True
 
-    async def open_task(self, row, text: str, *, forced: bool):
+    async def parse_task(self, row, text: str, *, forced: bool):
         period = self.store.one("SELECT * FROM edu_periods WHERE id=?", row["period"])
         profile = json.loads(period["profile"])
         reference = datetime.fromisoformat(row["posted"]).astimezone(ZoneInfo(profile["zone"]))
-        subjects = sorted({lesson["subject"] for lesson in json.loads(period["schedule"])})
+        subjects = sorted({option["subject"] for option in discipline_options(json.loads(period["schedule"]))})
         async with self.intake:
-            task = await self.nlp.assignment(text, subjects, reference, forced)
-        if not task.is_homework and not forced:
-            self.store.write("UPDATE edu_tasks SET status='ignored' WHERE id=? AND status='draft'", row["id"])
-            return
-        due, kind = deadline_for(task, period, reference)
-        if not task.is_homework or not task.subject or not task.parts or not due or task.questions:
-            hints = "\n".join(f"• {item}" for item in task.questions)
-            await self.tell(
-                row["chat"],
-                f"Черновик #{row['id']} пока не разослан. Нужно уточнить условие, дисциплину или дедлайн.\n"
-                f"{hints}\nВладелец может прислать /edu_fix {row['id']} и полный уточнённый текст в личку.",
-            )
-            return
+            return await self.nlp.assignment(text, subjects, reference, forced)
+
+    async def publish_draft(self, row, task, *, lesson_kind=""):
+        period = self.store.one("SELECT * FROM edu_periods WHERE id=?", row["period"])
+        due, kind = deadline_for(task, period, datetime.fromisoformat(row["posted"]), lesson_kind=lesson_kind)
+        if not task.subject or not task.parts or not due:
+            return False
         if self.store.publish_task(row["id"], task.subject, task.title or task.subject,
                                    due.astimezone(timezone.utc).isoformat(), kind, task.parts):
             await self.deliver_task(row["id"])
+        return True
+
+    async def open_task(self, row, text: str, *, forced: bool):
+        task = await self.parse_task(row, text, forced=forced)
+        if not task.is_homework and not forced:
+            self.store.write("UPDATE edu_tasks SET status='ignored' WHERE id=? AND status='draft'", row["id"])
+            return
+        if task.is_homework and await self.publish_draft(row, task):
+            return
+        await self.tell(
+            row["chat"], f"Черновик #{row['id']} пока не разослан. Уточните условие, дисциплину или дедлайн. "
+            f"Владелец может прислать /edu_fix {row['id']} и полный уточнённый текст в личку.",
+        )
 
     async def deliver_task(self, task_id):
         async with self.delivery_lock:
@@ -230,7 +274,9 @@ class HomeworkAgent:
                 zone = json.loads(period["profile"])["zone"]
                 due = datetime.fromisoformat(task["due"]).astimezone(ZoneInfo(zone))
                 content = "\n".join(f"№{part['number']}. {text_preview(part['text'], 105)}" for part in parts)
-                await self.tell(chat, f"Задание #{task_id} · {task['subject']}\nСрок: {due:%d.%m.%Y %H:%M} "
+                lesson_kind = self.store.intake_state(task_id)[1].get("lesson_kind")
+                lesson_label = f" ({lesson_kind})" if lesson_kind else ""
+                await self.tell(chat, f"Задание #{task_id} · {task['subject']}{lesson_label}\nСрок: {due:%d.%m.%Y %H:%M} "
                                 f"({zone})\n{content}\n"
                                 "Чтобы взять пункт, ответьте на эту карточку: «Я беру №4».")
                 self.store.mark_sent(chat, chat, "announcement", marker)
