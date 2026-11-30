@@ -28,6 +28,7 @@ from core.generator import Generator
 from core.llm import build_llm
 from core.pipeline import Pipeline
 from homework.agent import HomeworkAgent
+from homework.commands import register_commands
 from homework.nlp import HomeworkNLP
 from homework.store import HomeworkStore
 from homework.telegram import build_router as build_homework_router
@@ -214,6 +215,8 @@ async def main() -> None:
             )
 
         me = await bot.get_me()
+        if homework_enabled:
+            await register_commands(bot, owners, editorial_admin=cfg.admin_id if editorial_enabled else 0)
         log.info("Бот @%s запущен. Учебный режим: %s, редакционный режим: %s.",
                  me.username, homework_enabled, editorial_enabled)
         if editorial_enabled:

@@ -36,6 +36,7 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
                 url="https://example.invalid/telegram" if webhook else "",
             ))
             bot.get_me = AsyncMock(return_value=SimpleNamespace(username="test_bot"))
+            bot.set_my_commands = AsyncMock(return_value=True)
             bot.session.close = AsyncMock()
             dispatcher = MagicMock()
             dispatcher.start_polling = AsyncMock()
@@ -59,11 +60,22 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
                     with self.assertRaisesRegex(RuntimeError, "webhook"):
                         await main.main()
                     dispatcher.start_polling.assert_not_awaited()
+                    bot.set_my_commands.assert_not_awaited()
                     scheduler.start.assert_not_called()
                     self.assertFalse(path.exists())
                 else:
                     await main.main()
                     dispatcher.start_polling.assert_awaited_once()
+                    menus = {call.kwargs["scope"].type: call.args[0]
+                             for call in bot.set_my_commands.await_args_list}
+                    self.assertEqual(
+                        {scope: [cmd.command for cmd in menus[scope]]
+                         for scope in ("all_group_chats", "all_chat_administrators")},
+                        {"all_group_chats": ["task"], "all_chat_administrators": ["task", "edu_bind"]},
+                    )
+                    self.assertTrue(all(cmd.description for menu in menus.values() for cmd in menu))
+                    self.assertIn("edu_groups", [cmd.command for cmd in menus["chat"]])
+                    self.assertNotIn("edu_groups", [cmd.command for cmd in menus["all_private_chats"]])
                     dispatcher.include_router.assert_called_once()
                     self.assertEqual(dispatcher.include_router.call_args.args[0].name, "homework")
                     self.assertEqual(scheduler.add_job.call_args.kwargs["id"], "homework_remind")
