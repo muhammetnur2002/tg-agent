@@ -122,8 +122,16 @@ class HomeworkAgent:
 
     async def confirm_schedule(self, user, data):
         if "chat" not in data:
+            if "target_chat" not in data:
+                raise ValueError("Сначала выберите Telegram-группу в личке через /start.")
             self.store.set_dialog(user, "bind", data)
-            await self.tell(user, "Расписание подтверждено. Добавьте бота в учебную группу, "
+            try:
+                if await self.bind(data["target_chat"], user, automatic=True):
+                    await self.tell(user, "Расписание подтверждено. Выбранная Telegram-группа подключена.")
+                    return
+            except TelegramAPIError:
+                log.warning("Не удалось отправить инструкцию при автоматической привязке группы.")
+            await self.tell(user, "Расписание подтверждено. Добавьте бота в выбранную учебную группу, "
                             "назначьте его администратором. Если привязка не появилась, "
                             "отправьте в группе /edu_bind.")
             return
@@ -149,11 +157,15 @@ class HomeworkAgent:
             notice += "\nДля заданий " + ", ".join(unresolved) + " уточните срок через /edu_due."
         await self.tell(user, notice)
 
-    async def bind(self, chat, user):
+    async def bind(self, chat, user, *, automatic=False):
         state, data = self.store.dialog(user)
         if state != "bind" or user not in self.owners:
             return False
+        if data.get("target_chat") != chat:
+            raise ValueError("Этот чат не совпадает с выбранной группой. Проверьте настройку через /start в личке.")
         if not await self.member(chat, user, admin=True) or not await self.member(chat, self.bot.id, admin=True):
+            if automatic:
+                return False
             raise ValueError("Назначьте бота администратором. Привязку подтверждает администратор группы.")
         group = self.store.one("SELECT * FROM edu_groups WHERE id=?", chat)
         if group is None:

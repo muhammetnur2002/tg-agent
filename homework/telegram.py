@@ -12,7 +12,10 @@ from aiogram import F, Router
 from aiogram.enums import ChatType
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandObject, Filter
-from aiogram.types import CallbackQuery, ChatMemberUpdated, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import (
+    CallbackQuery, ChatMemberUpdated, InlineKeyboardButton, InlineKeyboardMarkup,
+    KeyboardButton, KeyboardButtonRequestChat, Message, ReplyKeyboardMarkup, ReplyKeyboardRemove,
+)
 
 from core.llm import LLMError
 from homework.agent import ADMINS, ASSIGNMENT_HINT, HomeworkAgent, profile_from_text, text_preview
@@ -21,7 +24,7 @@ from homework.nlp import Brief, claim_number
 PRIVATE = F.chat.type == ChatType.PRIVATE
 GROUP = F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP})
 STUDY_STATES = {"tutor", "brief", "brief_confirm"}
-DIALOG_STATES = STUDY_STATES | {"profile", "profile_steps", "schedule", "schedule_confirm", "join_name", "join_code"}
+DIALOG_STATES = STUDY_STATES | {"profile", "profile_steps", "group_target", "schedule", "schedule_confirm", "join_name", "join_code"}
 FORMAT_NAMES = {
     "topic": "тема", "objective": "что именно сделать", "format": "формат сдачи",
     "priority": "главное требование",
@@ -31,7 +34,7 @@ FORMAT_NAMES = {
 PROFILE_STEPS = (
     ("Как называется ваш вуз? Например: ВШЭ.", ()),
     ("Какая специальность или направление? Например: Маркетинг.", ()),
-    ("Как называется учебная группа? Например: М-31.", ()),
+    ("Как называется ваша группа в вузе? Напишите учебный код группы, например М-31.", ()),
     ("На каком вы курсе? Напишите число.", ()),
     ("Какой сейчас семестр? Напишите номер, например 5.", ()),
     ("Когда начался семестр? Напишите дату ГГГГ-ММ-ДД.", ()),
@@ -163,6 +166,60 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
         )) if options else None
         await agent.tell(user, f"Шаг {step + 1} из {len(PROFILE_STEPS)}. {prompt}", reply_markup=markup)
 
+    async def ask_group_target(user, data):
+        data.setdefault("request_id", secrets.randbelow(2**31 - 1) + 1)
+        store.set_dialog(user, "group_target", data)
+        keyboard = ReplyKeyboardMarkup(
+            keyboard=[[KeyboardButton(
+                text="Выбрать группу в Telegram",
+                request_chat=KeyboardButtonRequestChat(
+                    request_id=data["request_id"], chat_is_channel=False, request_title=True,
+                ),
+            )]],
+            resize_keyboard=True,
+            one_time_keyboard=True,
+        )
+        await agent.tell(user, "В какой Telegram-группе будет работать агент? Пришлите публичную "
+                         "ссылку, например https://t.me/groupgentbiai, или выберите группу кнопкой. "
+                         "Для закрытой группы используйте кнопку выбора.", reply_markup=keyboard)
+
+    async def choose_group_target(user, data, message, text):
+        shared = message.chat_shared
+        if shared is not None:
+            if shared.request_id != data.get("request_id") or shared.chat_id >= 0:
+                raise ValueError("Это запрос из другого шага. Выберите группу текущей кнопкой.")
+            target_id = shared.chat_id
+            label = shared.title or "выбранная Telegram-группа"
+        else:
+            public = re.fullmatch(r"(?:@|(?:https?://)?t\.me/)([A-Za-z][A-Za-z0-9_]{3,31})/?", text, re.I)
+            if not public:
+                raise ValueError("Пришлите публичную ссылку t.me/имягруппы или выберите группу кнопкой.")
+            try:
+                chat = await agent.bot.get_chat("@" + public[1])
+            except TelegramAPIError:
+                raise ValueError("Telegram не открыл эту группу по ссылке. Выберите её кнопкой.") from None
+            if chat.type not in {ChatType.GROUP, ChatType.SUPERGROUP}:
+                raise ValueError("По ссылке должна быть учебная группа Telegram.")
+            target_id = chat.id
+            label = "@" + (chat.username or public[1])
+        linked_group = store.one("SELECT owner FROM edu_groups WHERE id=?", target_id)
+        if linked_group:
+            raise ValueError("Эта группа уже привязана. Для неё можно обновить семестр или расписание.")
+        data["target_chat"] = target_id
+        data.pop("request_id", None)
+        await agent.tell(user, f"Группа выбрана: {label}.", reply_markup=ReplyKeyboardRemove())
+        if data.get("schedule"):
+            await finish_binding_step(user, data)
+        else:
+            store.set_dialog(user, "schedule", data)
+            await agent.tell(user, SCHEDULE_REQUEST)
+
+    async def finish_binding_step(user, data):
+        if "chat" not in data and "target_chat" not in data:
+            await ask_group_target(user, data)
+            return
+        await agent.confirm_schedule(user, data)
+
     async def advance_profile(user, data, text):
         answers = data.get("answers", [])
         if not answers and text.count("|") == 9:
@@ -177,8 +234,11 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
                 return
             data["profile"] = profile_from_text(" | ".join(answers))
         data.pop("answers", None)
-        store.set_dialog(user, "schedule", data)
-        await agent.tell(user, SCHEDULE_REQUEST)
+        if "chat" in data:
+            store.set_dialog(user, "schedule", data)
+            await agent.tell(user, SCHEDULE_REQUEST)
+        else:
+            await ask_group_target(user, data)
 
     async def begin_profile(user, data=None):
         store.set_dialog(user, "profile_steps", data or {})
@@ -190,7 +250,7 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
             await agent.tell(user, "Сначала пришлите расписание учебной группы.")
             return
         try:
-            await agent.confirm_schedule(user, data)
+            await finish_binding_step(user, data)
         except ValueError as exc:
             await agent.tell(user, str(exc))
 
@@ -225,13 +285,18 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
             elif action == "resume":
                 if state == "profile_steps":
                     await ask_profile_step(user, data.get("answers", []))
+                elif state == "group_target":
+                    await ask_group_target(user, data)
                 elif state in {"schedule", "schedule_confirm"}:
                     await agent.tell(user, SCHEDULE_REQUEST, reply_markup=(
                         buttons((("Подтвердить расписание", "edu:home:confirm"),))
                         if state == "schedule_confirm" else None
                     ))
                 elif state == "bind":
-                    await agent.tell(user, "Добавьте бота администратором группы и отправьте там /edu_bind.")
+                    if "target_chat" not in data:
+                        await ask_group_target(user, data)
+                    else:
+                        await agent.tell(user, "Добавьте бота администратором выбранной группы и отправьте там /edu_bind.")
                 else:
                     await begin_profile(user)
             elif action == "confirm":
@@ -303,6 +368,9 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
 
     @router.my_chat_member(GROUP, F.new_chat_member.status.in_(ADMINS))
     async def promoted(update: ChatMemberUpdated):
+        state, data = store.dialog(update.from_user.id)
+        if state != "bind" or data.get("target_chat") != update.chat.id:
+            return
         try:
             await agent.bind(update.chat.id, update.from_user.id)
         except (ValueError, TelegramAPIError):
@@ -325,7 +393,7 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
         if command.command == "start" and not code:
             state, _ = store.dialog(user)
             await answer(message, "Учебный агент. Что хотите сделать?", reply_markup=menu_markup(
-                user in agent.owners, state in {"profile_steps", "schedule", "schedule_confirm", "bind"},
+                user in agent.owners, state in {"profile_steps", "group_target", "schedule", "schedule_confirm", "bind"},
             ))
         else:
             await ask_student_name(user, code)
@@ -597,6 +665,8 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
             try:
                 if state in {"profile", "profile_steps"} and user in agent.owners:
                     await advance_profile(user, data, text)
+                elif state == "group_target" and user in agent.owners:
+                    await choose_group_target(user, data, message, text)
                 elif state in {"schedule", "schedule_confirm"} and user in agent.owners:
                     content = await agent.read_message(message) if override is None else text
                     if not content:

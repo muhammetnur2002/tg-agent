@@ -6,13 +6,14 @@ import tempfile
 import unittest
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.session.base import BaseSession
-from aiogram.methods import AnswerCallbackQuery, GetChatMember, GetMe, SendMessage
-from aiogram.types import ChatMemberAdministrator, ChatMemberLeft, ChatMemberMember, Message, Update, User
+from aiogram.methods import AnswerCallbackQuery, GetChat, GetChatMember, GetMe, SendMessage
+from aiogram.types import ChatMemberAdministrator, ChatMemberLeft, ChatMemberMember, InlineKeyboardMarkup, Message, Update, User
 
 from homework.agent import HomeworkAgent, deadline_for, profile_from_text
 from homework.nlp import Assignment, Brief, HomeworkNLP, Lesson, LessonTurn, Part, StudySchedule, claim_number, next_lesson
@@ -36,6 +37,7 @@ class TelegramSession(BaseSession):
     def __init__(self):
         super().__init__()
         self.calls = []
+        self.bot_admin = True
         self.allowed = {OWNER, STUDENT, OTHER, BOT_ID}
 
     async def close(self):
@@ -52,13 +54,17 @@ class TelegramSession(BaseSession):
                 chat={"id": method.chat_id, "type": "supergroup" if method.chat_id == GROUP else "private",
                       "title": "Marketing" if method.chat_id == GROUP else None},
                 text=method.text, from_user=account(BOT_ID),
-                reply_markup=method.reply_markup,
+                reply_markup=method.reply_markup if isinstance(method.reply_markup, InlineKeyboardMarkup) else None,
             )
         if isinstance(method, AnswerCallbackQuery):
             return True
         if isinstance(method, GetMe):
             return account(BOT_ID)
+        if isinstance(method, GetChat):
+            return SimpleNamespace(id=GROUP, type="supergroup", username="groupgentbiai")
         if isinstance(method, GetChatMember):
+            if method.user_id == BOT_ID and not self.bot_admin:
+                return ChatMemberMember(user=account(BOT_ID))
             if method.user_id in {OWNER, BOT_ID}:
                 flags = {key: False for key in ChatMemberAdministrator.model_fields if key.startswith("can_")}
                 return ChatMemberAdministrator(user=account(method.user_id), is_anonymous=False, **flags)
@@ -102,7 +108,7 @@ class HomeworkFlow(unittest.IsolatedAsyncioTestCase):
         self.dispatcher.include_router(build_router(self.agent, OWNER))
         self.index = 0
 
-    async def send(self, user, text, chat=None, reply=None, photo=False):
+    async def send(self, user, text, chat=None, reply=None, photo=False, chat_shared=None):
         self.index += 1
         data = {
             "message_id": self.index, "from": account(user), "date": datetime.now(timezone.utc),
@@ -114,6 +120,8 @@ class HomeworkFlow(unittest.IsolatedAsyncioTestCase):
             data["text"] = text
         if reply:
             data["reply_to_message"] = reply
+        if chat_shared:
+            data["chat_shared"] = chat_shared
         await self.dispatcher.feed_update(self.bot, Update(update_id=self.index, message=Message.model_validate(data)))
         return data
 
@@ -135,8 +143,14 @@ class HomeworkFlow(unittest.IsolatedAsyncioTestCase):
                               f"{today+timedelta(days=30)} | UTC | 00:00 | к паре")
         await self.send(OWNER, "/edu_bind", GROUP)
         self.assertEqual(self.store.groups(), [])
+        await self.send(OWNER, "https://t.me/groupgentbiai")
         await self.send(OWNER, "Четверг 10:00 Маркетинг")
+        self.session.bot_admin = False
         await self.send(OWNER, "/edu_confirm")
+        self.session.bot_admin = True
+        await self.send(OWNER, "/edu_bind", GROUP - 1)
+        self.assertFalse(self.store.groups())
+        self.assertIn("не совпадает", self.session.messages(GROUP - 1)[-1].text)
         await self.send(OWNER, "/edu_bind", GROUP)
         return self.store.groups()[0]["code"]
 
@@ -176,11 +190,18 @@ class HomeworkFlow(unittest.IsolatedAsyncioTestCase):
         await self.choose(OWNER, "edu:profile:7:1")
         await self.choose(OWNER, "edu:profile:8:0")
         await self.choose(OWNER, "edu:profile:9:1")
+        keyboard = self.session.messages(OWNER)[-1].reply_markup
+        request = keyboard.keyboard[0][0].request_chat
+        self.assertFalse(request.chat_is_channel)
+        payload = {"request_id": request.request_id, "chat_id": GROUP, "title": "Учебная группа"}
+        await self.send(OWNER, None, chat_shared=dict(payload, request_id=request.request_id + 1))
+        self.assertEqual(self.store.dialog(OWNER)[0], "group_target")
+        await self.send(OWNER, None, chat_shared=payload)
         self.assertIn("обязательное расписание", self.session.messages(OWNER)[-1].text)
         await self.send(OWNER, "Четверг 10:00 Маркетинг")
         self.assertIn("edu:home:confirm", str(self.session.messages(OWNER)[-1].reply_markup))
         await self.choose(OWNER, "edu:home:confirm")
-        await self.send(OWNER, "/edu_bind", GROUP)
+        self.assertIn("Telegram-группа подключена", self.session.messages(OWNER)[-1].text)
         profile = json.loads(self.store.period_rows(GROUP)[0]["profile"])
         self.assertEqual((profile["university"], profile["course"], profile["semester"]), ("ВШЭ", 3, 5))
         self.assertEqual((profile["zone"], profile["remind"], profile["default"]), ("Asia/Ashgabat", "09:00", "к паре"))
