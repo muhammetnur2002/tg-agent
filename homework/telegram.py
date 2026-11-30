@@ -5,7 +5,9 @@ import asyncio
 import json
 import re
 import secrets
-from datetime import date, datetime, timezone
+
+import httpx
+from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from aiogram import F, Router
@@ -19,12 +21,13 @@ from aiogram.types import (
 
 from core.llm import LLMError
 from homework.agent import ADMINS, ASSIGNMENT_HINT, HomeworkAgent, profile_from_text, text_preview
-from homework.nlp import Brief, claim_number
+from homework.nlp import Brief, claim_number, week_parity
+from homework.schedule_web import date_in_text, fetch_timetable, group_in_text, search_timetable
 
 PRIVATE = F.chat.type == ChatType.PRIVATE
 GROUP = F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP})
 STUDY_STATES = {"tutor", "brief", "brief_confirm"}
-DIALOG_STATES = STUDY_STATES | {"profile", "profile_steps", "group_target", "schedule", "schedule_confirm", "join_name", "join_code"}
+DIALOG_STATES = STUDY_STATES | {"profile", "profile_steps", "group_target", "schedule", "schedule_confirm", "group_code", "join_name", "join_code"}
 FORMAT_NAMES = {
     "topic": "тема", "objective": "что именно сделать", "format": "формат сдачи",
     "priority": "главное требование",
@@ -47,8 +50,8 @@ PROFILE_STEPS = (
      (("Уточнить у владельца", "уточнять"), ("Считать сроком следующую пару", "к паре"))),
 )
 SCHEDULE_REQUEST = (
-    "Теперь пришлите обязательное расписание на этот семестр текстом или фото. "
-    "Укажите дисциплины, дни, время и чередование недель, если оно есть."
+    "Нужно расписание на этот семестр. Бот может поискать его по вузу и коду группы. "
+    "Также можно прислать публичную ссылку, текст или скриншот с дисциплинами, днями и временем."
 )
 
 
@@ -57,6 +60,61 @@ def buttons(*rows):
         [InlineKeyboardButton(text=label, callback_data=value) for label, value in row]
         for row in rows
     ])
+
+
+def schedule_keyboard():
+    return buttons((("Найти расписание в интернете", "edu:home:find"),),
+                   (("Проверить код группы в вузе", "edu:home:groupcode"),))
+
+
+def schedule_review_keyboard():
+    return buttons((("Подтвердить расписание", "edu:home:confirm"),),
+                   (("Неверная группа в вузе", "edu:home:groupcode"),
+                    ("Пришлю скриншот", "edu:home:photo")))
+
+
+def schedule_preview(schedule, profile, tomorrow):
+    days = ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
+    labels = {"odd": "Нечётная неделя", "even": "Чётная неделя"}
+    start, end = (date.fromisoformat(profile[field]) for field in ("start", "end"))
+    parity = week_parity(tomorrow, start, schedule.week_reference, schedule.reference_parity)
+    alternating = any(lesson.weeks != "all" for lesson in schedule.lessons)
+    ordered = sorted(schedule.lessons, key=lambda item: (item.weekday, item.at, item.subject))
+
+    def line(lesson):
+        when = f"{lesson.at:%H:%M}" + (f"–{lesson.ends_at:%H:%M}" if lesson.ends_at else "")
+        details = " · ".join(filter(None, (lesson.room, lesson.teacher)))
+        return f"{days[lesson.weekday - 1]} {when} — {lesson.subject}" + (f" · {details}" if details else "")
+
+    tomorrow_label = f"Завтра, {tomorrow:%d.%m.%Y}" + (f" · {labels[parity].lower()}" if alternating else "")
+    if not start <= tomorrow <= end:
+        tomorrow_lines = ["Дата за пределами этого семестра."]
+    else:
+        tomorrow_lines = [line(item) for item in ordered
+                          if item.weekday == tomorrow.isoweekday() and item.weeks in ("all", parity)]
+        tomorrow_lines = tomorrow_lines or ["Занятий в расписании нет."]
+    lines = [
+        f"{profile['university']}, группа {profile['name']} · {profile['course']}-й курс, {profile['semester']}-й семестр",
+        f"Семестр: {start:%d.%m.%Y} — {end:%d.%m.%Y} · {profile['zone']}",
+        "",
+        tomorrow_label,
+        *tomorrow_lines,
+    ]
+    if schedule.valid_from or schedule.valid_until:
+        source_start = schedule.valid_from.strftime("%d.%m.%Y") if schedule.valid_from else "не указано"
+        source_end = schedule.valid_until.strftime("%d.%m.%Y") if schedule.valid_until else "не указано"
+        lines.append(f"Срок действия в источнике: {source_start} — {source_end}.")
+    if alternating:
+        anchor = schedule.week_reference or start
+        label = labels[schedule.reference_parity or "odd"].lower()
+        qualifier = "Указано в источнике" if schedule.week_reference else "Принято для проверки"
+        lines.append(f"{qualifier}: неделя с датой {anchor:%d.%m.%Y} — {label}. Проверьте это.")
+        for week, name in labels.items():
+            lines.extend(("", name, *([line(item) for item in ordered if item.weeks in ("all", week)]
+                                       or ["Занятий нет."])))
+    else:
+        lines.extend(("", "Расписание одинаковое каждую неделю", *(line(item) for item in ordered)))
+    return "\n".join(lines)
 
 
 def profile_input(step, text, answers):
@@ -212,7 +270,7 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
             await finish_binding_step(user, data)
         else:
             store.set_dialog(user, "schedule", data)
-            await agent.tell(user, SCHEDULE_REQUEST)
+            await agent.tell(user, SCHEDULE_REQUEST, reply_markup=schedule_keyboard())
 
     async def finish_binding_step(user, data):
         if "chat" not in data and "target_chat" not in data:
@@ -236,7 +294,7 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
         data.pop("answers", None)
         if "chat" in data:
             store.set_dialog(user, "schedule", data)
-            await agent.tell(user, SCHEDULE_REQUEST)
+            await agent.tell(user, SCHEDULE_REQUEST, reply_markup=schedule_keyboard())
         else:
             await ask_group_target(user, data)
 
@@ -254,11 +312,59 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
         except ValueError as exc:
             await agent.tell(user, str(exc))
 
+    async def preview_timetable(user, data, text, source=None):
+        profile = data["profile"]
+        schedule = await agent.nlp.schedule(
+            text, group=profile["name"], semester=f"{profile['start']} — {profile['end']}"
+        )
+        if schedule.questions:
+            await agent.tell(user, "Уточните и пришлите полное расписание ещё раз:\n" + "\n".join(schedule.questions))
+            return
+        if ((schedule.valid_from and schedule.valid_from.isoformat() > profile["start"]) or
+            (schedule.valid_until and schedule.valid_until.isoformat() < profile["end"])):
+            await agent.tell(user, "Даты в источнике не покрывают указанный семестр. Проверьте код "
+                             "группы, пришлите актуальное расписание или заново укажите даты семестра.",
+                             reply_markup=schedule_keyboard())
+            return
+        if schedule.week_reference is not None:
+            profile["week_reference"] = schedule.week_reference.isoformat()
+            profile["reference_parity"] = schedule.reference_parity
+        else:
+            profile.pop("week_reference", None)
+            profile.pop("reference_parity", None)
+        if source:
+            profile["schedule_source"] = source
+        else:
+            profile.pop("schedule_source", None)
+        data["schedule"] = [lesson.model_dump(mode="json") for lesson in schedule.lessons]
+        store.set_dialog(user, "schedule_confirm", data)
+        tomorrow = datetime.now(ZoneInfo(profile["zone"])).date() + timedelta(days=1)
+        preview = schedule_preview(schedule, profile, tomorrow)
+        if source:
+            preview = f"Источник расписания: {source}\n\n" + preview
+        for offset in range(0, len(preview), 3600):
+            await agent.tell(user, preview[offset:offset + 3600], disable_web_page_preview=True)
+        await agent.tell(user, "Проверьте расписание, код группы и даты семестра, затем подтвердите.",
+                         reply_markup=schedule_review_keyboard())
+
+    async def lookup_timetable(user, data):
+        await agent.tell(user, "Ищу расписание по вузу, коду группы и датам семестра…")
+        try:
+            result = await asyncio.wait_for(search_timetable(data["profile"]), timeout=40)
+            if result:
+                await preview_timetable(user, data, result[1], source=result[0])
+                return
+        except (httpx.HTTPError, OSError, LLMError, TimeoutError, ValueError):
+            pass
+        await agent.tell(user, "Не нашёл открытое расписание, в котором совпадают группа и обе даты семестра. "
+                         "Проверьте код группы в вузе или пришлите скриншот. Подойдёт и публичная ссылка.",
+                         reply_markup=schedule_keyboard())
+
     async def ask_student_name(user, code=""):
         store.set_dialog(user, "join_name", {"code": code})
         await agent.tell(user, "Как тебя зовут? Напиши имя. Затем я проверю код и членство в учебной группе.")
 
-    @router.callback_query(F.data.regexp(r"^edu:(?:home:(?:setup|resume|join|tasks|confirm)|profile:[789]:[01])$"))
+    @router.callback_query(F.data.regexp(r"^edu:(?:home:(?:setup|resume|join|tasks|confirm|find|groupcode|photo)|profile:[789]:[01])$"))
     async def menu_click(call: CallbackQuery):
         if not call.message or call.message.chat.type != ChatType.PRIVATE:
             await call.answer("Откройте личный чат с ботом.", show_alert=True)
@@ -289,9 +395,10 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
                     await ask_group_target(user, data)
                 elif state in {"schedule", "schedule_confirm"}:
                     await agent.tell(user, SCHEDULE_REQUEST, reply_markup=(
-                        buttons((("Подтвердить расписание", "edu:home:confirm"),))
-                        if state == "schedule_confirm" else None
+                        schedule_review_keyboard() if state == "schedule_confirm" else schedule_keyboard()
                     ))
+                elif state == "group_code":
+                    await agent.tell(user, "Введите правильный код группы в вузе, например М-31.")
                 elif state == "bind":
                     if "target_chat" not in data:
                         await ask_group_target(user, data)
@@ -301,6 +408,21 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
                     await begin_profile(user)
             elif action == "confirm":
                 await finish_schedule(user)
+            elif action in {"find", "groupcode", "photo"}:
+                if state not in {"schedule", "schedule_confirm", "group_code"} or "profile" not in data:
+                    await agent.tell(user, "Откройте текущую настройку через /start.")
+                    return
+                data.pop("schedule", None)
+                if action == "groupcode":
+                    store.set_dialog(user, "group_code", data)
+                    await agent.tell(user, "Какой правильный код группы в вузе? Например: М-31.")
+                else:
+                    store.set_dialog(user, "schedule", data)
+                    if action == "find":
+                        await lookup_timetable(user, data)
+                    else:
+                        await agent.tell(user, "Пришлите скриншот расписания. Если есть чётная и нечётная недели, "
+                                         "пришлите их одним изображением или добавьте обе таблицы текстом.")
             elif action == "join":
                 await ask_student_name(user)
             else:
@@ -393,7 +515,7 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
         if command.command == "start" and not code:
             state, _ = store.dialog(user)
             await answer(message, "Учебный агент. Что хотите сделать?", reply_markup=menu_markup(
-                user in agent.owners, state in {"profile_steps", "group_target", "schedule", "schedule_confirm", "bind"},
+                user in agent.owners, state in {"profile_steps", "group_target", "schedule", "schedule_confirm", "group_code", "bind"},
             ))
         else:
             await ask_student_name(user, code)
@@ -667,27 +789,29 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
                     await advance_profile(user, data, text)
                 elif state == "group_target" and user in agent.owners:
                     await choose_group_target(user, data, message, text)
+                elif state == "group_code" and user in agent.owners:
+                    profile_input(2, text, [])
+                    data["profile"]["name"] = text
+                    store.set_dialog(user, "schedule", data)
+                    await agent.tell(user, SCHEDULE_REQUEST, reply_markup=schedule_keyboard())
                 elif state in {"schedule", "schedule_confirm"} and user in agent.owners:
                     content = await agent.read_message(message) if override is None else text
                     if not content:
                         raise ValueError("Пришлите расписание текстом или как фото.")
-                    schedule = await agent.nlp.schedule(content)
-                    if schedule.questions:
-                        await answer(message, "Уточните и пришлите полное расписание ещё раз:\n" + "\n".join(schedule.questions))
-                        return
-                    data["schedule"] = [lesson.model_dump(mode="json") for lesson in schedule.lessons]
-                    store.set_dialog(user, "schedule_confirm", data)
-                    weekdays = ("пн", "вт", "ср", "чт", "пт", "сб", "вс")
-                    parity = {"all": "", "odd": " (нечётные недели)", "even": " (чётные недели)"}
-                    lines = [f"{weekdays[item.weekday - 1]} {item.at:%H:%M} {item.subject}{parity[item.weeks]}"
-                             for item in schedule.lessons]
-                    profile = data["profile"]
-                    overview = (f"{profile['name']}: {profile['course']}-й курс, {profile['semester']}-й семестр\n"
-                                f"{profile['start']} — {profile['end']} · {profile['zone']}\n" + "\n".join(lines))
-                    for start in range(0, len(overview), 3800):
-                        await answer(message, overview[start:start + 3800])
-                    await answer(message, "Проверьте расписание и подтвердите. Для правок пришлите полную замену.",
-                                 reply_markup=buttons((("Подтвердить расписание", "edu:home:confirm"),)))
+                    if re.fullmatch(r"https://[^\s]+", content):
+                        try:
+                            link, page = await asyncio.wait_for(fetch_timetable(content), timeout=25)
+                        except (httpx.HTTPError, OSError, TimeoutError):
+                            raise ValueError("Ссылка недоступна. Пришлите расписание текстом или скриншотом.") from None
+                        profile = data["profile"]
+                        if not group_in_text(profile["name"], page) or not all(
+                            date_in_text(date.fromisoformat(profile[key]), page) for key in ("start", "end")
+                        ):
+                            raise ValueError("На странице не совпадают код группы или даты семестра. "
+                                             "Проверьте их или пришлите скриншот.")
+                        await preview_timetable(user, data, page, source=link)
+                    else:
+                        await preview_timetable(user, data, content)
                 elif state == "join_name":
                     if not text or len(text) > 100:
                         raise ValueError("Напиши имя длиной до 100 символов.")

@@ -24,10 +24,13 @@ class Lesson(BaseModel):
     weekday: int = Field(ge=1, le=7)
     at: time
     weeks: Literal["all", "odd", "even"] = "all"
+    ends_at: time | None = None
+    room: Short | None = None
+    teacher: Short | None = None
 
     @model_validator(mode="after")
     def local_time(self):
-        if self.at.tzinfo is not None:
+        if self.at.tzinfo is not None or (self.ends_at and self.ends_at.tzinfo is not None):
             raise ValueError("Lesson times must use the group's timezone")
         return self
 
@@ -35,6 +38,18 @@ class Lesson(BaseModel):
 class StudySchedule(BaseModel):
     lessons: list[Lesson] = Field(min_length=1, max_length=100)
     questions: list[Short] = Field(default_factory=list, max_length=8)
+    valid_from: date | None = None
+    valid_until: date | None = None
+    week_reference: date | None = None
+    reference_parity: Literal["odd", "even"] | None = None
+
+    @model_validator(mode="after")
+    def valid_reference(self):
+        if self.valid_from and self.valid_until and self.valid_until < self.valid_from:
+            raise ValueError("Даты действия расписания идут в обратном порядке.")
+        if bool(self.week_reference) != bool(self.reference_parity):
+            raise ValueError("Для привязки недель нужны дата и чётность.")
+        return self
 
 
 class Part(BaseModel):
@@ -78,21 +93,30 @@ def normalized(value: str) -> str:
     return " ".join(value.casefold().replace("ё", "е").split())
 
 
+def week_parity(day: date, start: date, reference: date | None = None,
+                reference_parity: str | None = None) -> str:
+    anchor = reference or start
+    monday = anchor - timedelta(days=anchor.weekday())
+    offset = (day - monday).days // 7
+    anchor_even = reference_parity == "even"
+    return "even" if (offset + (1 if anchor_even else 0)) % 2 else "odd"
+
+
 def next_lesson(
-    lessons: list[Lesson], subject: str, after: datetime, start: date, end: date, zone: ZoneInfo
+    lessons: list[Lesson], subject: str, after: datetime, start: date, end: date, zone: ZoneInfo,
+    reference: date | None = None, reference_parity: str | None = None,
 ) -> datetime | None:
     matches = [item for item in lessons if normalized(item.subject) == normalized(subject)]
     if not matches:
         return None
-    first_monday = start - timedelta(days=start.weekday())
     day = max(after.astimezone(zone).date(), start)
     while day <= end:
-        week = (day - first_monday).days // 7 + 1
+        parity = week_parity(day, start, reference, reference_parity)
         options = [
             datetime.combine(day, item.at, zone)
             for item in matches
             if day.isoweekday() == item.weekday
-            and item.weeks in ("all", "odd" if week % 2 else "even")
+            and item.weeks in ("all", parity)
         ]
         upcoming = [option for option in options if option > after]
         if upcoming:
@@ -144,13 +168,18 @@ class HomeworkNLP:
         )
         return schema.model_validate(parse_json(raw))
 
-    async def schedule(self, text: str) -> StudySchedule:
+    async def schedule(self, text: str, *, group: str = "", semester: str = "") -> StudySchedule:
         return await self.parse(
             StudySchedule,
             "Разбери повторяющееся расписание. weekday 1–7 (понедельник–воскресенье). "
             "Время локальное. Не додумывай нечитаемые или отсутствующие дни, время и предметы. "
-            "Задай questions при любой неоднозначности. weeks=all только для занятия без чередования.",
-            text=text,
+            "Задай questions при любой неоднозначности. weeks=all только для занятия без чередования. "
+            "Если даны отдельные таблицы чётной и нечётной недели, не смешивай занятия. "
+            "Укажи week_reference и reference_parity только если источник явно связывает дату с чётностью. "
+            "Укажи valid_from и valid_until, если в исходнике есть срок действия расписания. "
+            "Если указан код группы, извлекай только её расписание. Сохрани аудиторию, преподавателя и "
+            "время окончания, если они указаны.",
+            text=text, group=group, semester=semester,
         )
 
     async def assignment(self, text: str, subjects: list[str], reference: datetime, forced: bool) -> Assignment:

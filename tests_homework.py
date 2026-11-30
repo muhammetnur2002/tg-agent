@@ -7,7 +7,7 @@ import unittest
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 from zoneinfo import ZoneInfo
 
 from aiogram import Bot, Dispatcher
@@ -18,7 +18,8 @@ from aiogram.types import ChatMemberAdministrator, ChatMemberLeft, ChatMemberMem
 from homework.agent import HomeworkAgent, deadline_for, profile_from_text
 from homework.nlp import Assignment, Brief, HomeworkNLP, Lesson, LessonTurn, Part, StudySchedule, claim_number, next_lesson
 from homework.store import HomeworkStore
-from homework.telegram import build_router, tools_for
+from homework.schedule_web import date_in_text, group_in_text, public_hostname
+from homework.telegram import build_router, schedule_preview, tools_for
 
 BOT_ID = 99999
 OWNER = 200
@@ -197,7 +198,7 @@ class HomeworkFlow(unittest.IsolatedAsyncioTestCase):
         await self.send(OWNER, None, chat_shared=dict(payload, request_id=request.request_id + 1))
         self.assertEqual(self.store.dialog(OWNER)[0], "group_target")
         await self.send(OWNER, None, chat_shared=payload)
-        self.assertIn("обязательное расписание", self.session.messages(OWNER)[-1].text)
+        self.assertIn("Нужно расписание", self.session.messages(OWNER)[-1].text)
         await self.send(OWNER, "Четверг 10:00 Маркетинг")
         self.assertIn("edu:home:confirm", str(self.session.messages(OWNER)[-1].reply_markup))
         await self.choose(OWNER, "edu:home:confirm")
@@ -205,6 +206,47 @@ class HomeworkFlow(unittest.IsolatedAsyncioTestCase):
         profile = json.loads(self.store.period_rows(GROUP)[0]["profile"])
         self.assertEqual((profile["university"], profile["course"], profile["semester"]), ("ВШЭ", 3, 5))
         self.assertEqual((profile["zone"], profile["remind"], profile["default"]), ("Asia/Ashgabat", "09:00", "к паре"))
+
+    async def test_schedule_lookup_and_group_code_correction(self):
+        today = datetime.now(timezone.utc).date()
+        start, end = today - timedelta(days=6), today + timedelta(days=50)
+        await self.send(OWNER, "/edu_setup")
+        await self.send(OWNER, f"КНИТУ | Химия | 999 | 3 | 5 | {start} | {end} | UTC | 08:00 | уточнять")
+        await self.send(OWNER, "https://t.me/groupgentbiai")
+        with patch("homework.telegram.search_timetable", new_callable=AsyncMock) as search:
+            search.return_value = None
+            await self.choose(OWNER, "edu:home:find")
+            self.assertIn("не нашёл", self.session.messages(OWNER)[-1].text.lower())
+            self.assertEqual(search.call_args.args[0]["name"], "999")
+            await self.choose(OWNER, "edu:home:groupcode")
+            await self.send(OWNER, "123")
+            tomorrow = today + timedelta(days=1)
+            self.nlp.schedule.return_value = StudySchedule(
+                lessons=[
+                    Lesson(subject="Химия", weekday=tomorrow.isoweekday(), at="09:00", weeks="even"),
+                    Lesson(subject="Математика", weekday=tomorrow.isoweekday(), at="08:00", weeks="odd"),
+                ],
+                valid_from=start, valid_until=end, week_reference=tomorrow, reference_parity="even",
+            )
+            search.return_value = ("https://www.kstu.ru/timetable", f"123 {start} {end}")
+            await self.choose(OWNER, "edu:home:find")
+            self.assertEqual(search.call_args.args[0]["name"], "123")
+        preview = self.session.messages(OWNER)[-2].text
+        self.assertIn(f"Завтра, {tomorrow:%d.%m.%Y} · чётная неделя", preview)
+        self.assertIn("https://www.kstu.ru/timetable", preview)
+        self.assertIn("Нечётная неделя", preview)
+        self.assertIn("Чётная неделя", preview)
+        self.assertEqual(self.store.dialog(OWNER)[0], "schedule_confirm")
+        self.assertFalse(self.store.groups())
+        await self.choose(OWNER, "edu:home:photo")
+        self.nlp.schedule.return_value = StudySchedule(
+            lessons=[Lesson(subject="Архив", weekday=1, at="09:00")],
+            valid_until=start - timedelta(days=1),
+        )
+        self.agent.read_message = AsyncMock(return_value="Опубликован старый учебный семестр")
+        await self.send(OWNER, "", photo=True)
+        self.assertIn("не покрывают указанный семестр", self.session.messages(OWNER)[-1].text)
+        self.assertEqual(self.store.dialog(OWNER)[0], "schedule")
 
     async def test_group_onboarding_photo_claims_reminders_and_both_modes(self):
         code = await self.configure()
@@ -299,6 +341,23 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual(next_lesson(lessons, "маркетинг", now, since, until, zone),
                          datetime(2026, 11, 12, 10, tzinfo=zone))
         self.assertIsNone(next_lesson(lessons, "Физика", now, since, until, zone))
+
+    def test_timetable_preview_and_public_source_checks(self):
+        profile = profile_from_text("КФУ | Химия | М-31 | 3 | 5 | 2026-11-01 | 2026-12-30 | UTC | 09:00 | к паре")
+        tomorrow = date(2026, 11, 3)
+        schedule = StudySchedule(lessons=[Lesson(subject="Химия", weekday=2, at="10:00", room="101")])
+        preview = schedule_preview(schedule, profile, tomorrow)
+        self.assertIn("Завтра, 03.11.2026\nВт 10:00 — Химия · 101", preview)
+        self.assertIn("Расписание одинаковое каждую неделю", preview)
+        self.assertTrue(group_in_text("М-31", "Учебная группа М – 31"))
+        self.assertFalse(group_in_text("М-31", "Учебная группа М-311"))
+        self.assertTrue(date_in_text(tomorrow, "с 3.11.2026"))
+        self.assertFalse(date_in_text(tomorrow, "с 03.11.2025"))
+        self.assertEqual(public_hostname("https://kpfu.ru/timetable"), "kpfu.ru")
+        for url in ("http://kpfu.ru/", "https://localhost/", "https://127.0.0.1/",
+                    "https://pro.example:8888/", "https://user@kpfu.ru/"):
+            with self.assertRaises(ValueError):
+                public_hostname(url)
 
     def test_local_quota_persists(self):
         with tempfile.TemporaryDirectory() as directory:

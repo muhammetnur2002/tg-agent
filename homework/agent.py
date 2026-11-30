@@ -71,7 +71,9 @@ def deadline_for(data: Assignment, period, reference: datetime) -> tuple[datetim
     )):
         lessons = [Lesson.model_validate(lesson) for lesson in json.loads(period["schedule"])]
         return next_lesson(lessons, data.subject, reference, date.fromisoformat(period["start"]),
-                           date.fromisoformat(period["end"]), zone), "schedule"
+                           date.fromisoformat(period["end"]), zone,
+                           date.fromisoformat(profile["week_reference"]) if profile.get("week_reference") else None,
+                           profile.get("reference_parity")), "schedule"
     return None, "unknown"
 
 
