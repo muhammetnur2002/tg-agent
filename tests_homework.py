@@ -428,6 +428,19 @@ class HomeworkFlow(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Пункт 1 — пока свободен.", digest)
         self.assertIn("«Я беру 1»", digest)
 
+    async def test_edu_fix_notice_is_only_sent_to_the_group_owner(self):
+        await self.configure()
+        self.nlp.assignment.return_value = Assignment(
+            is_homework=True, subject="Маркетинг", parts=[Part(number=1, text="Пример")],
+            due_type="unclear",
+        )
+        await self.send(OWNER, "/task Маркетинг", GROUP)
+        before = len(self.session.messages(GROUP))
+        await self.send(OWNER, "/edu_fix 1 Маркетинг, пример задания")
+        self.assertIn("/edu_fix 1", self.session.messages(OWNER)[-1].text)
+        self.assertEqual(len(self.session.messages(GROUP)), before)
+        self.assertEqual(self.store.one("SELECT status FROM edu_tasks")["status"], "draft")
+
     async def test_unresolved_deadline_stays_in_draft(self):
         await self.configure()
         self.nlp.assignment.return_value = Assignment(

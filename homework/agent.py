@@ -249,17 +249,24 @@ class HomeworkAgent:
             await self.deliver_task(row["id"])
         return True
 
-    async def open_task(self, row, text: str, *, forced: bool):
+    async def open_task(self, row, text: str, *, forced: bool) -> bool:
         task = await self.parse_task(row, text, forced=forced)
         if not task.is_homework and not forced:
             self.store.write("UPDATE edu_tasks SET status='ignored' WHERE id=? AND status='draft'", row["id"])
-            return
+            return False
         if task.is_homework and await self.publish_draft(row, task):
-            return
-        await self.tell(
-            row["chat"], f"Черновик #{row['id']} пока не разослан. Уточните условие, дисциплину или дедлайн. "
-            f"Владелец может прислать /edu_fix {row['id']} и полный уточнённый текст в личку.",
-        )
+            return True
+
+        group = self.store.one("SELECT owner FROM edu_groups WHERE id=?", row["chat"])
+        if group:
+            try:
+                await self.tell(
+                    group["owner"], f"Черновик #{row['id']} ждёт уточнения. "
+                    f"Отправьте /edu_fix {row['id']} и укажите полное условие, дисциплину и срок.",
+                )
+            except TelegramAPIError as exc:
+                log.warning("Не удалось уведомить владельца о черновике %s: %s", row["id"], type(exc).__name__)
+        return False
 
     async def deliver_task(self, task_id):
         async with self.delivery_lock:

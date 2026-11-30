@@ -566,11 +566,12 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
             await answer(message, "Черновик не найден или у вас к нему нет доступа.")
             return
         try:
-            await agent.open_task(row, text, forced=True)
+            published = await agent.open_task(row, text, forced=True)
         except (LLMError, TimeoutError, ValueError):
             await answer(message, "Обработка текста временно недоступна. Попробуйте ещё раз.")
         else:
-            await answer(message, "Черновик проверен. Статус и уточнения опубликованы в группе.")
+            if published:
+                await answer(message, "Уточнённое задание опубликовано в группе.")
 
     @router.message(PRIVATE, Command("edu_assign"))
     async def assign(message: Message, command: CommandObject):
