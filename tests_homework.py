@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.session.base import BaseSession
-from aiogram.methods import AnswerCallbackQuery, GetChat, GetChatMember, GetMe, SendMessage
+from aiogram.methods import AnswerCallbackQuery, EditMessageText, GetChat, GetChatMember, GetMe, SendMessage
 from aiogram.types import ChatMemberAdministrator, ChatMemberLeft, ChatMemberMember, InlineKeyboardMarkup, Message, Update, User
 
 from homework.agent import HomeworkAgent, deadline_for, discipline_options, profile_from_text
@@ -60,7 +60,7 @@ class TelegramSession(BaseSession):
                 text=method.text, from_user=account(BOT_ID),
                 reply_markup=method.reply_markup if isinstance(method.reply_markup, InlineKeyboardMarkup) else None,
             )
-        if isinstance(method, AnswerCallbackQuery):
+        if isinstance(method, (AnswerCallbackQuery, EditMessageText)):
             return True
         if isinstance(method, GetMe):
             return account(BOT_ID)
@@ -174,6 +174,57 @@ class HomeworkFlow(unittest.IsolatedAsyncioTestCase):
         await self.send(player, f"/start edu_{code}")
         await self.send(player, f"Студент {player}")
         await self.send(player, str(player))
+
+    async def test_deadline_tabs_scope_group_and_personal_lists(self):
+        code = await self.configure()
+        await self.register(code, STUDENT)
+        period = self.store.period_rows(GROUP)[0]
+        now = datetime.now(timezone.utc)
+
+        def publish(subject, chat, source, due, assignee=None):
+            task = self.store.put_task(chat, self.store.period_rows(chat)[0]["id"], source, subject, now.isoformat())
+            self.store.publish_task(task["id"], subject, subject, due, "explicit",
+                                    [Part(number=1, text="Пункт 1"), Part(number=2, text="Пункт 2")])
+            if assignee:
+                self.store.take(chat, task["id"], 1, assignee)
+            return task["id"]
+
+        future = (now + timedelta(days=1)).isoformat()
+        past = (now - timedelta(days=1)).isoformat()
+        publish("Будущая работа", GROUP, 1, future, STUDENT)
+        completed = publish("Прошедшая работа", GROUP, 2, past, STUDENT)
+        self.store.mark_done(completed, 1, STUDENT)
+        publish("Чужой пункт", GROUP, 3, past, OTHER)
+        publish("Срок уточняется", GROUP, 4, None)
+        self.store.put_task(GROUP, period["id"], 5, "Черновик", now.isoformat())
+        foreign = GROUP - 10
+        self.store.put_period(foreign, OTHER, json.loads(period["profile"]), json.loads(period["schedule"]))
+        publish("Соседняя группа", foreign, 2, past)
+
+        await self.send(STUDENT, "/edu_tasks", GROUP)
+        message = self.session.messages(GROUP)[-1]
+        self.assertIn("Будущая работа", message.text)
+        self.assertNotIn("Прошедшая работа", message.text)
+        await self.choose(STUDENT, "edu:list:past:0", chat=GROUP)
+        group_history = next(call for call in reversed(self.session.calls) if isinstance(call, EditMessageText))
+        self.assertIn("Прошедшая работа", group_history.text)
+        self.assertIn("Чужой пункт", group_history.text)
+        self.assertNotIn("Соседняя группа", group_history.text)
+        self.assertNotIn("Выполнено", group_history.text)
+        await self.choose(STUDENT, "edu:list:undated:0", chat=GROUP)
+        self.assertIn("Срок уточняется", self.session.calls[-1].text)
+        self.assertNotIn("Черновик", self.session.calls[-1].text)
+
+        await self.send(STUDENT, "/edu_tasks")
+        self.assertIn("Будущая работа", self.session.messages(STUDENT)[-1].text)
+        await self.choose(STUDENT, "edu:list:past:0")
+        self.assertIn("Прошедшая работа", self.session.calls[-1].text)
+        self.assertIn("Выполнено", self.session.calls[-1].text)
+        self.assertNotIn("Чужой пункт", self.session.calls[-1].text)
+        self.session.allowed.discard(STUDENT)
+        await self.choose(STUDENT, "edu:list:upcoming:0")
+        self.assertIn("/edu_join", self.session.calls[-1].text)
+        self.assertNotIn("Будущая работа", self.session.calls[-1].text)
 
     async def test_personal_plan_checks_parity_and_keeps_events_private(self):
         zone = ZoneInfo("Europe/Moscow")

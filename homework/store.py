@@ -8,6 +8,16 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+PERSONAL_TASKS = """
+    SELECT t.*,p.number,p.text,p.assignee,s.name,COALESCE(pr.done,0) AS done
+    FROM edu_tasks t JOIN edu_parts p ON p.task=t.id
+    JOIN edu_students s ON s.chat=t.chat AND s.user=?
+    LEFT JOIN edu_progress pr ON pr.task=t.id AND pr.number=p.number AND pr.user=s.user
+    WHERE t.status='open' AND
+      (p.assignee=s.user OR
+       ((SELECT COUNT(*) FROM edu_parts WHERE task=t.id)=1 AND p.assignee IS NULL))
+"""
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS edu_groups (
     id INTEGER PRIMARY KEY,
@@ -248,14 +258,21 @@ class HomeworkStore:
 
     def assigned(self, task, number, user):
         return self.one(
-            """SELECT t.*,p.number,p.text,p.assignee,s.name,COALESCE(pr.done,0) AS done
-               FROM edu_tasks t JOIN edu_parts p ON p.task=t.id
-               JOIN edu_students s ON s.chat=t.chat AND s.user=?
-               LEFT JOIN edu_progress pr ON pr.task=t.id AND pr.number=p.number AND pr.user=s.user
-               WHERE t.id=? AND p.number=? AND t.status='open' AND
-                 (p.assignee=s.user OR
-                  ((SELECT COUNT(*) FROM edu_parts WHERE task=t.id)=1 AND p.assignee IS NULL))""",
+            PERSONAL_TASKS + " AND t.id=? AND p.number=?",
             user, task, number,
+        )
+
+    def personal_tasks(self, chat, user):
+        return self.all(
+            "SELECT task.*,period.profile FROM (" + PERSONAL_TASKS + " AND t.chat=?) task "
+            "JOIN edu_periods period ON period.id=task.period",
+            user, chat,
+        )
+
+    def group_tasks(self, chat):
+        return self.all(
+            "SELECT task.*,period.profile FROM edu_tasks task "
+            "JOIN edu_periods period ON period.id=task.period WHERE task.chat=? AND task.status='open'", chat,
         )
 
     def mark_done(self, task, number, user):

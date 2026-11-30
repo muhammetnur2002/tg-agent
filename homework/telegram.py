@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 
 from aiogram import F, Router
 from aiogram.enums import ChatType
-from aiogram.exceptions import TelegramAPIError
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command, CommandObject, Filter
 from aiogram.types import (
     CallbackQuery, ChatMemberUpdated, ForceReply, InlineKeyboardButton, InlineKeyboardMarkup,
@@ -34,6 +34,8 @@ FORMAT_NAMES = {
     "topic": "тема", "objective": "что именно сделать", "format": "формат сдачи",
     "priority": "главное требование",
 }
+TASK_TABS = {"upcoming": "Срок ещё не прошёл", "past": "Срок прошёл", "undated": "Без срока"}
+TASK_PAGE_SIZE = 8
 
 
 def profile_matches(user, value):
@@ -804,28 +806,94 @@ def build_router(agent: HomeworkAgent, editorial_admin: int) -> Router:
     async def tasks(message: Message):
         await show_tasks(message.from_user.id)
 
+    @router.message(GROUP, Command("edu_tasks"), linked)
+    async def group_tasks(message: Message):
+        text, markup = task_list(store.group_tasks(message.chat.id), "upcoming", 0, chat=message.chat)
+        await answer(message, text, reply_markup=markup)
+
+    async def personal_tasks(user):
+        chats = [row["chat"] for row in store.all("SELECT chat FROM edu_students WHERE user=?", user)
+                 if await agent.member(row["chat"], user)]
+        return [task for chat in chats for task in store.personal_tasks(chat, user)], bool(chats)
+
+    def task_list(items, tab, page, *, chat=None, registered=True):
+        now = datetime.now(timezone.utc)
+        matches = []
+        for item in items:
+            due = datetime.fromisoformat(item["due"]) if item["due"] else None
+            bucket = "undated" if due is None else ("past" if due < now else "upcoming")
+            if bucket == tab:
+                matches.append((due, item))
+        matches.sort(key=lambda pair: (pair[0] or now, pair[1]["id"]), reverse=tab == "past")
+        last_page = max(0, (len(matches) - 1) // TASK_PAGE_SIZE)
+        page = min(page, last_page)
+        start = page * TASK_PAGE_SIZE
+        lines = [f"{'Задания группы' if chat else 'Мои задания'} · {TASK_TABS[tab]}"]
+        rows = []
+        for due, item in matches[start:start + TASK_PAGE_SIZE]:
+            profile = json.loads(item["profile"])
+            subject = item["subject"]
+            title = item["title"]
+            label = f"{subject} — {title}" if title and title != subject else subject
+            heading = f"#{item['id']} · {text_preview(label, 150)}"
+            deadline = (f"Срок {due.astimezone(ZoneInfo(profile['zone'])):%d.%m.%Y %H:%M %Z}"
+                        if due else "Срок уточняется")
+            if chat:
+                lines.extend(("", heading, deadline))
+                if chat.type == ChatType.SUPERGROUP and str(chat.id).startswith("-100"):
+                    rows.append([InlineKeyboardButton(text=f"Исходное задание #{item['id']}",
+                                                     url=f"https://t.me/c/{str(chat.id)[4:]}/{item['source']}")])
+            else:
+                progress = "Выполнено" if item["done"] else "Не отмечено выполненным"
+                lines.extend(("", f"{heading} · пункт {item['number']}",
+                              f"{text_preview(profile['name'], 55)} · {deadline} · {progress}"))
+                rows.append([InlineKeyboardButton(text=f"Открыть #{item['id']} · пункт {item['number']}",
+                                                 callback_data=f"edu:menu:{item['id']}:{item['number']}")])
+        if not registered:
+            lines.extend(("", "Доступных заданий нет. Чтобы увидеть свои задания, вступи в учебную группу через /edu_join."))
+        elif not matches:
+            lines.extend(("", "Здесь пока нет заданий."))
+        if last_page:
+            lines.extend(("", f"Страница {page + 1} из {last_page + 1}"))
+            navigation = []
+            if page:
+                navigation.append(InlineKeyboardButton(text="← Назад", callback_data=f"edu:list:{tab}:{page-1}"))
+            if page < last_page:
+                navigation.append(InlineKeyboardButton(text="Дальше →", callback_data=f"edu:list:{tab}:{page+1}"))
+            rows.append(navigation)
+        rows.append([InlineKeyboardButton(text=label, callback_data=f"edu:list:{key}:0")
+                     for key, label in TASK_TABS.items() if key != tab])
+        return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
     async def show_tasks(user):
-        items = []
-        for membership in store.all("SELECT chat FROM edu_students WHERE user=?", user):
-            chat = membership["chat"]
-            if not await agent.member(chat, user):
-                continue
-            for part in store.all(
-                "SELECT p.task,p.number FROM edu_parts p JOIN edu_tasks t ON t.id=p.task "
-                "WHERE t.chat=? AND t.status='open' ORDER BY t.due DESC", chat,
-            ):
-                item = store.assigned(part["task"], part["number"], user)
-                if item and not item["done"]:
-                    items.append(item)
-        if not items:
-            await agent.tell(user, "Открытых назначенных заданий нет. Если нужно, зарегистрируйтесь через /edu_join.")
+        items, registered = await personal_tasks(user)
+        text, markup = task_list(items, "upcoming", 0, registered=registered)
+        await agent.tell(user, text, reply_markup=markup)
+
+    @router.callback_query(F.data.regexp(r"^edu:list:(upcoming|past|undated):[0-9]{1,6}$"))
+    async def task_list_click(call: CallbackQuery):
+        if not isinstance(call.message, Message):
+            await call.answer()
             return
-        rows = [
-            [InlineKeyboardButton(text=text_preview(f"{item['subject']} · #{item['id']} №{item['number']}", 65),
-                                  callback_data=f"edu:menu:{item['id']}:{item['number']}")]
-            for item in items[:30]
-        ]
-        await agent.tell(user, "Открытые задания:", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+        chat = call.message.chat
+        if chat.type != ChatType.PRIVATE and not (chat.type in (ChatType.GROUP, ChatType.SUPERGROUP)
+                                                  and await linked(call.message)):
+            await call.answer("Список доступен в учебной группе или в личке.", show_alert=True)
+            return
+        await call.answer()
+        _, _, tab, page = call.data.split(":")
+        if chat.type == ChatType.PRIVATE:
+            if chat.id != call.from_user.id:
+                return
+            items, registered = await personal_tasks(call.from_user.id)
+            text, markup = task_list(items, tab, int(page), registered=registered)
+        else:
+            text, markup = task_list(store.group_tasks(chat.id), tab, int(page), chat=chat)
+        try:
+            await call.message.edit_text(text, reply_markup=markup, parse_mode=None)
+        except TelegramBadRequest as exc:
+            if "message is not modified" not in exc.message:
+                raise
 
     async def task_subjects(row, author, data, page=0):
         options = data["options"]

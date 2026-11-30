@@ -71,7 +71,8 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(
                         {scope: [cmd.command for cmd in menus[scope]]
                          for scope in ("all_group_chats", "all_chat_administrators")},
-                        {"all_group_chats": ["task"], "all_chat_administrators": ["task", "edu_bind"]},
+                        {"all_group_chats": ["task", "edu_tasks"],
+                         "all_chat_administrators": ["task", "edu_tasks", "edu_bind"]},
                     )
                     self.assertTrue(all(cmd.description for menu in menus.values() for cmd in menu))
                     self.assertIn("edu_groups", [cmd.command for cmd in menus["chat"]])
